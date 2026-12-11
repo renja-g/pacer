@@ -76,20 +76,23 @@ func WithSlack(slack int) Option {
 // DynamicPacer ensures requests are evenly distributed over the remaining
 // time in a fixed window, adjusting automatically after idle periods.
 type DynamicPacer struct {
-	mu              sync.Mutex
-	windowSize      time.Duration
-	windowSizeNanos int64
-	maxRequests     int
+	mu          sync.Mutex
+	windowSize  time.Duration
+	maxRequests int
 
-	startTime        time.Time
-	windowStartNanos int64
-	windowEndNanos   int64
-	requestsDone     int
-	lastRequestNanos int64
-	hasLastRequest   bool
-	slack            int
-	slackRemaining   int
-	clock            Clock
+	windowStart    time.Time
+	windowEnd      time.Time
+	requestsDone   int
+	lastRequestAt  time.Time
+	hasLastRequest bool
+	slack          int
+	slackRemaining int
+	clock          Clock
+}
+
+type reservation struct {
+	target    time.Time
+	windowEnd time.Time
 }
 
 // New creates a new pacer for the given rate.
@@ -115,18 +118,15 @@ func New(rate int, opts ...Option) *DynamicPacer {
 	}
 
 	now := cfg.clock.Now()
-	windowSizeNanos := cfg.per.Nanoseconds()
 
 	return &DynamicPacer{
-		windowSize:       cfg.per,
-		windowSizeNanos:  windowSizeNanos,
-		maxRequests:      rate,
-		startTime:        now,
-		windowStartNanos: 0,
-		windowEndNanos:   windowSizeNanos,
-		slack:            cfg.slack,
-		slackRemaining:   cfg.slack,
-		clock:            cfg.clock,
+		windowSize:     cfg.per,
+		maxRequests:    rate,
+		windowStart:    now,
+		windowEnd:      now.Add(cfg.per),
+		slack:          cfg.slack,
+		slackRemaining: cfg.slack,
+		clock:          cfg.clock,
 	}
 }
 
@@ -147,106 +147,155 @@ func (s *DynamicPacer) activeClock() Clock {
 	return s.clock
 }
 
-func (s *DynamicPacer) take(spread bool) time.Time {
-	// 1. Get the current time outside the lock.
-	clock := s.activeClock()
-	now := clock.Now()
-	nowNanos := now.Sub(s.startTime).Nanoseconds()
-
-	// 2. Pass now into the math function.
-	delay := s.reserve(nowNanos, spread)
-
-	// 3. Sleep outside the lock.
-	if delay > 0 {
-		clock.Sleep(delay)
-		return now.Add(delay)
-	}
-
-	return now
-}
-
-// reserve calculates the required wait time without blocking.
-// reserve takes now as an argument so the critical section is pure math.
-func (s *DynamicPacer) reserve(nowNanos int64, spread bool) time.Duration {
+func (s *DynamicPacer) nextReservation(clock Clock, spread bool) (time.Time, reservation) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := clock.Now()
+	return now, s.reserveLocked(now, spread)
+}
+
+func (s *DynamicPacer) take(spread bool) time.Time {
+	clock := s.activeClock()
+
+	for {
+		now, res := s.nextReservation(clock, spread)
+
+		if !res.target.After(now) {
+			return now
+		}
+
+		// Sleep only until the reservation deadline and handle waits longer
+		// than a single time.Duration (~292 years) in chunks.
+		cur := clock.Now()
+		for cur.Before(res.windowEnd) {
+			remaining := res.target.Sub(cur)
+			if remaining <= 0 {
+				break
+			}
+			clock.Sleep(remaining)
+			next := clock.Now()
+			if !next.After(cur) {
+				// Non-advancing clock (e.g. fixed test clock): avoid spinning.
+				break
+			}
+			cur = next
+		}
+
+		if !cur.Before(res.windowEnd) {
+			// The reserved window elapsed before execution; re-reserve in the active window.
+			continue
+		}
+		if cur.After(res.target) {
+			return cur
+		}
+		return res.target
+	}
+}
+
+// reserve calculates the required wait time without blocking.
+func (s *DynamicPacer) reserve(now time.Time, spread bool) time.Duration {
+	s.mu.Lock()
+	res := s.reserveLocked(now, spread)
+	s.mu.Unlock()
+
+	if !res.target.After(now) {
+		return 0
+	}
+	return res.target.Sub(now)
+}
+
+func (s *DynamicPacer) reserveLocked(now time.Time, spread bool) reservation {
 	// 1. Shift window if current time has passed the active window boundary.
-	if nowNanos >= s.windowEndNanos {
-		intervalsPassed := (nowNanos - s.windowStartNanos) / s.windowSizeNanos
-		s.windowStartNanos += intervalsPassed * s.windowSizeNanos
-		s.windowEndNanos = s.windowStartNanos + s.windowSizeNanos
+	if !now.Before(s.windowEnd) {
+		for !now.Before(s.windowEnd) {
+			elapsed := now.Sub(s.windowStart)
+			intervalsPassed := elapsed / s.windowSize
+			if intervalsPassed <= 0 {
+				intervalsPassed = 1
+			}
+			s.windowStart = s.windowStart.Add(intervalsPassed * s.windowSize)
+			s.windowEnd = s.windowStart.Add(s.windowSize)
+		}
 		s.requestsDone = 0
-		s.lastRequestNanos = 0
+		s.lastRequestAt = time.Time{}
 		s.hasLastRequest = false
 		s.slackRemaining = s.slack
 	}
 
-	effectiveNowNanos := nowNanos
-	var waitBeforeWindow int64
-	if nowNanos < s.windowStartNanos {
-		waitBeforeWindow = s.windowStartNanos - nowNanos
-		effectiveNowNanos = s.windowStartNanos
+	effectiveNow := now
+	if effectiveNow.Before(s.windowStart) {
+		effectiveNow = s.windowStart
 	}
 
 	requestsLeft := s.maxRequests - s.requestsDone
 
 	// 2. Window exhausted
 	if requestsLeft <= 0 {
-		waitTime := s.windowEndNanos - effectiveNowNanos
-		s.windowStartNanos = s.windowEndNanos
-		s.windowEndNanos = s.windowStartNanos + s.windowSizeNanos
+		s.windowStart = s.windowEnd
+		s.windowEnd = s.windowStart.Add(s.windowSize)
 		s.requestsDone = 1
-		s.lastRequestNanos = s.windowStartNanos
+		s.lastRequestAt = s.windowStart
 		s.hasLastRequest = true
 		s.slackRemaining = s.slack
-		return time.Duration(waitBeforeWindow + waitTime)
+		return reservation{
+			target:    s.windowStart,
+			windowEnd: s.windowEnd,
+		}
 	}
 
 	if !spread {
 		s.requestsDone++
-		if !s.hasLastRequest || effectiveNowNanos > s.lastRequestNanos {
-			s.lastRequestNanos = effectiveNowNanos
+		if !s.hasLastRequest || effectiveNow.After(s.lastRequestAt) {
+			s.lastRequestAt = effectiveNow
 		}
 		s.hasLastRequest = true
-		return time.Duration(waitBeforeWindow)
+		return reservation{
+			target:    effectiveNow,
+			windowEnd: s.windowEnd,
+		}
 	}
 
 	// 3. Dynamic spacing
-	baseNanos := effectiveNowNanos
-	if s.hasLastRequest && s.lastRequestNanos > baseNanos {
-		baseNanos = s.lastRequestNanos
+	base := effectiveNow
+	if s.hasLastRequest && s.lastRequestAt.After(base) {
+		base = s.lastRequestAt
 	}
-	timeLeft := s.windowEndNanos - baseNanos
+	timeLeft := s.windowEnd.Sub(base)
 	if timeLeft < 0 {
 		timeLeft = 0
 	}
-	interval := timeLeft / int64(requestsLeft)
+	interval := timeLeft / time.Duration(requestsLeft)
 
-	var delay int64
-	targetTimeNanos := effectiveNowNanos
+	targetTime := effectiveNow
+	maxTarget := s.windowEnd.Add(-time.Nanosecond)
 
 	// 4. Target calculation
+	var delay time.Duration
 	if s.hasLastRequest {
-		targetTimeNanos = s.lastRequestNanos + interval
-		if targetTimeNanos < effectiveNowNanos {
-			targetTimeNanos = effectiveNowNanos
-		} else {
-			delay = targetTimeNanos - effectiveNowNanos
+		targetTime = s.lastRequestAt.Add(interval)
+		if targetTime.After(maxTarget) {
+			targetTime = maxTarget
 		}
+		if targetTime.Before(effectiveNow) {
+			targetTime = effectiveNow
+		}
+		delay = targetTime.Sub(effectiveNow)
 	}
 
 	if delay > 0 && s.slackRemaining > 0 {
 		s.slackRemaining--
-		delay = 0
-		targetTimeNanos = effectiveNowNanos
+		targetTime = effectiveNow
 	}
 
 	s.requestsDone++
-	if !s.hasLastRequest || targetTimeNanos > s.lastRequestNanos {
-		s.lastRequestNanos = targetTimeNanos
+	if !s.hasLastRequest || targetTime.After(s.lastRequestAt) {
+		s.lastRequestAt = targetTime
 	}
 	s.hasLastRequest = true
 
-	return time.Duration(waitBeforeWindow + delay)
+	return reservation{
+		target:    targetTime,
+		windowEnd: s.windowEnd,
+	}
 }
