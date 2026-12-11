@@ -19,6 +19,7 @@ import (
 	"math/bits"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -176,6 +177,8 @@ type DynamicPacer struct {
 	slackRemaining int
 	clock          Clock
 
+	stateVersion atomic.Uint64
+
 	// Separate FIFO turn queues for spread (Take) and burst (TakeBurst) callers,
 	// ordered by arrival seq so bursts can claim spare capacity and recheck on
 	// window rollover independently of sleeping spread callers without stealing
@@ -318,12 +321,33 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 }
 
 func (s *DynamicPacer) acquireOrAdmit(clock Clock, spread bool) (admitted bool, now, target time.Time, seq uint64, waitCh chan struct{}) {
-	now = clock.Now()
-	pNow := s.pacerTime(now)
+	if s.useMono {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.acquireOrAdmitLocked(clock.Now(), spread)
+	}
 
+	for {
+		ver := s.stateVersion.Load()
+		now = clock.Now()
+		if matched, ok, execAt, nextTarget, nextSeq, ch := s.acquireOrAdmitVersioned(ver, now, spread); matched {
+			return ok, execAt, nextTarget, nextSeq, ch
+		}
+	}
+}
+
+func (s *DynamicPacer) acquireOrAdmitVersioned(ver uint64, now time.Time, spread bool) (matched, admitted bool, execAt, target time.Time, seq uint64, waitCh chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.stateVersion.Load() != ver {
+		return false, false, time.Time{}, time.Time{}, 0, nil
+	}
+	admitted, execAt, target, seq, waitCh = s.acquireOrAdmitLocked(now, spread)
+	return true, admitted, execAt, target, seq, waitCh
+}
+
+func (s *DynamicPacer) acquireOrAdmitLocked(now time.Time, spread bool) (admitted bool, execAt, target time.Time, seq uint64, waitCh chan struct{}) {
 	own, other := s.queuesFor(spread)
 	if own.busy {
 		s.nextSeq++
@@ -332,6 +356,7 @@ func (s *DynamicPacer) acquireOrAdmit(clock Clock, spread bool) (admitted bool, 
 		return false, time.Time{}, time.Time{}, seq, waitCh
 	}
 
+	pNow := s.pacerTime(now)
 	s.nextSeq++
 	seq = s.nextSeq
 	if ok, nextTarget := s.tryAdmitLocked(pNow, spread, false, false, time.Time{}, other.countBefore(seq)); ok {
@@ -343,13 +368,35 @@ func (s *DynamicPacer) acquireOrAdmit(clock Clock, spread bool) (admitted bool, 
 }
 
 func (s *DynamicPacer) tryAdmitWithClock(clock Clock, spread bool, seq uint64, backlogged, timerWaited bool, waitedTarget time.Time) (ok bool, now, target time.Time, nextCh chan struct{}) {
-	now = clock.Now()
-	pNow := s.pacerTime(now)
+	if s.useMono {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.tryAdmitWithNowLocked(clock.Now(), spread, seq, backlogged, timerWaited, waitedTarget)
+	}
 
+	for {
+		ver := s.stateVersion.Load()
+		now = clock.Now()
+		if matched, admitted, execAt, nextTarget, ch := s.tryAdmitVersioned(ver, now, spread, seq, backlogged, timerWaited, waitedTarget); matched {
+			return admitted, execAt, nextTarget, ch
+		}
+	}
+}
+
+func (s *DynamicPacer) tryAdmitVersioned(ver uint64, now time.Time, spread bool, seq uint64, backlogged, timerWaited bool, waitedTarget time.Time) (matched, ok bool, execAt, target time.Time, nextCh chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.stateVersion.Load() != ver {
+		return false, false, time.Time{}, time.Time{}, nil
+	}
+	ok, execAt, target, nextCh = s.tryAdmitWithNowLocked(now, spread, seq, backlogged, timerWaited, waitedTarget)
+	return true, ok, execAt, target, nextCh
+}
+
+func (s *DynamicPacer) tryAdmitWithNowLocked(now time.Time, spread bool, seq uint64, backlogged, timerWaited bool, waitedTarget time.Time) (ok bool, execAt, target time.Time, nextCh chan struct{}) {
 	own, other := s.queuesFor(spread)
+	pNow := s.pacerTime(now)
 	ok, target = s.tryAdmitLocked(pNow, spread, backlogged, timerWaited, waitedTarget, other.countBefore(seq))
 	if ok {
 		// Release the turn under the same lock that committed admission so no
@@ -401,6 +448,7 @@ func (s *DynamicPacer) advanceWindowLocked(now time.Time) {
 	s.lastRequestAt = time.Time{}
 	s.hasLastRequest = false
 	s.slackRemaining = s.slack
+	s.stateVersion.Add(1)
 }
 
 func (s *DynamicPacer) admitLocked(now time.Time, spread, useAnchor bool, anchorTarget time.Time) {
@@ -413,6 +461,7 @@ func (s *DynamicPacer) admitLocked(now time.Time, spread, useAnchor bool, anchor
 		s.lastRequestAt = anchor
 	}
 	s.hasLastRequest = true
+	s.stateVersion.Add(1)
 }
 
 func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, backlogged, timerWaited bool, waitedTarget time.Time, reservedForOther int) (admitted bool, target time.Time) {

@@ -1670,48 +1670,234 @@ func TestTurnQueueReleasesOversizedBackingArray(t *testing.T) {
 }
 
 type barrierClock struct {
-	now     time.Time
-	calls   atomic.Int32
-	arrived chan struct{}
-	release chan struct{}
+	mu           sync.Mutex
+	now          time.Time
+	calls        int
+	barrierFirst int
+	arrived      chan struct{}
+	release      chan struct{}
+	onSleep      func(call int, d time.Duration)
+	sleepCalls   int
 }
 
 func (c *barrierClock) Now() time.Time {
-	n := c.calls.Add(1)
-	if n == 2 {
-		close(c.arrived)
-		<-c.release
-	} else if n == 3 {
-		<-c.arrived
-		close(c.release)
+	c.mu.Lock()
+	c.calls++
+	n := c.calls
+	first := c.barrierFirst
+	arrived := c.arrived
+	release := c.release
+	t := c.now
+	c.mu.Unlock()
+
+	if n == first {
+		close(arrived)
+		<-release
+	} else if n == first+1 {
+		<-arrived
+		close(release)
 	}
-	return c.now
+	return t
 }
 
-func (c *barrierClock) Sleep(time.Duration) {}
+func (c *barrierClock) SetNow(t time.Time) {
+	c.mu.Lock()
+	c.now = t
+	c.mu.Unlock()
+}
+
+func (c *barrierClock) Sleep(d time.Duration) {
+	c.mu.Lock()
+	call := c.sleepCalls
+	c.sleepCalls++
+	cb := c.onSleep
+	c.mu.Unlock()
+	if cb != nil {
+		cb(call, d)
+	}
+}
 
 func TestDynamicPacerBarrierClockDoesNotDeadlock(t *testing.T) {
-	clk := &barrierClock{
-		now:     time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-		arrived: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	p := New(2, Per(10*time.Second), WithClock(clk))
+	t.Run("initial-admission", func(t *testing.T) {
+		clk := &barrierClock{
+			now:          time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			barrierFirst: 2,
+			arrived:      make(chan struct{}),
+			release:      make(chan struct{}),
+		}
+		p := New(2, Per(10*time.Second), WithClock(clk))
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	for i := 0; i < 2; i++ {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				defer wg.Done()
+				_ = p.TakeBurst()
+			}()
+		}
+		waitGroupBoundedFatal(t, &wg, "barrier clock initial TakeBurst")
+	})
+
+	t.Run("retry-admission", func(t *testing.T) {
+		start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		window := 10 * time.Second
+
+		bothSleeping := make(chan struct{})
+		wakeBoth := make(chan struct{})
+		var wakeOnce sync.Once
+		releaseBoth := func() { wakeOnce.Do(func() { close(wakeBoth) }) }
+
+		var sleepCount atomic.Int32
+		var clk *barrierClock
+		clk = &barrierClock{
+			now:          start,
+			barrierFirst: 8, // After New(1), 2 bursts(2,3), spread acquire+sleepchk(4,5), burst acquire+sleepchk(6,7)
+			arrived:      make(chan struct{}),
+			release:      make(chan struct{}),
+			onSleep: func(call int, d time.Duration) {
+				if call < 2 {
+					if sleepCount.Add(1) == 2 {
+						close(bothSleeping)
+					}
+					<-wakeBoth
+					return
+				}
+				clk.SetNow(clk.Now().Add(d))
+			},
+		}
+
+		var workers sync.WaitGroup
+		t.Cleanup(func() {
+			releaseBoth()
+			waitGroupBounded(t, &workers, "barrier retry workers")
+		})
+
+		p := New(2, Per(window), WithClock(clk))
+		// Fill window 0 [0, 10s).
+		_ = p.TakeBurst()
+		_ = p.TakeBurst()
+
+		// Launch one spread caller and one burst caller; both sleep for window 1.
+		workers.Add(2)
 		go func() {
-			defer wg.Done()
+			defer workers.Done()
+			_ = p.Take()
+		}()
+		go func() {
+			defer workers.Done()
 			_ = p.TakeBurst()
 		}()
-	}
-	waitGroupBoundedFatal(t, &wg, "barrier clock concurrent TakeBurst")
+
+		recvBounded(t, bothSleeping, "both retry callers sleeping")
+		clk.SetNow(start.Add(window))
+		releaseBoth()
+		waitGroupBoundedFatal(t, &workers, "barrier clock retry admission")
+	})
+}
+
+func TestDynamicPacerStaleClockSampleDoesNotBypassWindowCap(t *testing.T) {
+	t.Run("default-clock-mutex-held-across-rollover", func(t *testing.T) {
+		window := 40 * time.Millisecond
+		p := New(1, Per(window))
+		origin := p.monoOrigin
+
+		// Hold p.mu across the window 0 -> window 1 boundary while caller 1 waits on TakeBurst.
+		p.mu.Lock()
+		type result struct {
+			returned time.Time
+			released time.Time
+		}
+		c1Done := make(chan result, 1)
+		go func() {
+			ts := p.TakeBurst()
+			c1Done <- result{returned: ts, released: time.Now()}
+		}()
+
+		time.Sleep(window + 15*time.Millisecond)
+		p.mu.Unlock()
+
+		r1 := recvBounded(t, c1Done, "caller 1 completion")
+		t2 := p.TakeBurst()
+		r2 := result{returned: t2, released: time.Now()}
+
+		w1Returned := r1.returned.Sub(origin) / window
+		w2Returned := r2.returned.Sub(origin) / window
+		if w1Returned < 1 {
+			t.Fatalf("caller 1 returned in expired window %d (elapsed=%v), want >= 1", w1Returned, r1.returned.Sub(origin))
+		}
+		if w2Returned <= w1Returned {
+			t.Fatalf("both callers admitted in window %d (t1=%v, t2=%v)", w1Returned, r1.returned.Sub(origin), r2.returned.Sub(origin))
+		}
+		if r2.released.Sub(origin)/window <= r1.released.Sub(origin)/window {
+			t.Fatalf("both callers released in same window (rel1=%v, rel2=%v)", r1.released.Sub(origin), r2.released.Sub(origin))
+		}
+	})
+
+	t.Run("injected-clock-resamples-on-state-change", func(t *testing.T) {
+		start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		window := 10 * time.Second
+
+		// Caller 1 reads t=0 and pauses inside Now() while Caller 2 advances the clock to
+		// t=12s and takes window 1's only permit. When Caller 1 resumes, stateVersion changed,
+		// so it must resample fresh t=12s and wait until window 2 (20s) instead of claiming window 0.
+		c1InNow := make(chan struct{})
+		releaseC1Now := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockC1 := func() { releaseOnce.Do(func() { close(releaseC1Now) }) }
+
+		var nowCalls atomic.Int32
+		var clk *controlledClock
+		clk = &controlledClock{
+			now: start,
+			onSleep: func(call int, d time.Duration) {
+				clk.SetNow(clk.Now().Add(d))
+			},
+		}
+		clk.onNow = func(cur time.Time) time.Time {
+			if nowCalls.Add(1) == 2 { // Caller 1's initial Now()
+				clk.mu.Unlock()
+				close(c1InNow)
+				<-releaseC1Now
+				clk.mu.Lock()
+			}
+			return clk.now
+		}
+
+		var workers sync.WaitGroup
+		t.Cleanup(func() {
+			unlockC1()
+			waitGroupBounded(t, &workers, "stale-sample worker")
+		})
+
+		p := New(1, Per(window), WithClock(clk))
+
+		c1Done := make(chan time.Time, 1)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			c1Done <- p.TakeBurst()
+		}()
+		recvBounded(t, c1InNow, "caller 1 paused in Now")
+
+		// Caller 2 runs at t=12s and fills window 1 [10s, 20s).
+		clk.SetNow(start.Add(12 * time.Second))
+		if got := p.TakeBurst(); !got.Equal(start.Add(12 * time.Second)) {
+			t.Fatalf("caller 2 = %v, want %v", got, start.Add(12*time.Second))
+		}
+
+		// Resume Caller 1; it must resample and wait until window 2 (20s).
+		unlockC1()
+		got1 := recvBounded(t, c1Done, "caller 1 completion")
+		if want := start.Add(20 * time.Second); !got1.Equal(want) {
+			t.Fatalf("caller 1 = %v, want %v (must not bypass window 1 cap)", got1, want)
+		}
+	})
 }
 
 func TestDynamicPacerLongWindowUsesMonotonicOrigin(t *testing.T) {
 	// 200-year window started today exceeds Go's 33-bit monotonic wall-time ceiling (year 2157).
-	// Default realClock pacing must still use monotonic elapsed offsets from monoOrigin.
+	// Default realClock pacing must use monotonic elapsed offsets from monoOrigin for
+	// both admission and sleep calculations.
 	longWindow := 200 * 365 * 24 * time.Hour
 	p := New(2, Per(longWindow))
 
@@ -1723,6 +1909,36 @@ func TestDynamicPacerLongWindowUsesMonotonicOrigin(t *testing.T) {
 	}
 	if got := p.windowEnd.Sub(p.windowStart); got != longWindow {
 		t.Fatalf("window duration = %v, want %v", got, longWindow)
+	}
+
+	// Drive two Take() calls using monotonic samples anchored to monoOrigin.
+	base := p.monoOrigin
+	fc := &fakeClock{now: base}
+	p.clock = fc
+
+	t1 := p.Take()
+	if !t1.Equal(base) {
+		t.Fatalf("1st Take = %v, want %v", t1, base)
+	}
+	if !p.lastRequestAt.Equal(time.Unix(0, 0)) {
+		t.Fatalf("1st lastRequestAt = %v, want %v", p.lastRequestAt, time.Unix(0, 0))
+	}
+
+	// 2nd Take() at base + 1s should target half the 200-year window (100y),
+	// sleeping 100y - 1s and setting internal anchor to epoch + 100y.
+	halfWindow := longWindow / 2
+	fc.now = base.Add(time.Second)
+	t2 := p.Take()
+
+	wantSleep := halfWindow - time.Second
+	if len(fc.slept) != 1 || fc.slept[0] != wantSleep {
+		t.Fatalf("slept = %v, want [%v]", fc.slept, wantSleep)
+	}
+	if wantT2 := base.Add(halfWindow); !t2.Equal(wantT2) {
+		t.Fatalf("2nd Take = %v, want %v", t2, wantT2)
+	}
+	if wantAnchor := time.Unix(0, 0).Add(halfWindow); !p.lastRequestAt.Equal(wantAnchor) {
+		t.Fatalf("2nd lastRequestAt = %v, want %v", p.lastRequestAt, wantAnchor)
 	}
 }
 
