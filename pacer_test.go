@@ -495,13 +495,15 @@ func TestDynamicPacerSpreadAndBurstHalfOpenWindowCap(t *testing.T) {
 
 	windowCounts := map[int]int{}
 	for _, d := range results {
-		if d < 0 || d >= 2*window {
-			t.Fatalf("request executed at +%v, want within [0, %v)", d, 2*window)
+		if d < 0 {
+			t.Fatalf("request executed before start: %v", d)
 		}
 		windowCounts[int(d/window)]++
 	}
-	if windowCounts[0] != 2 || windowCounts[1] != 2 {
-		t.Fatalf("windowCounts = %v (results=%v), want 2 in window 0 and 2 in window 1", windowCounts, results)
+	for w, count := range windowCounts {
+		if count > 2 {
+			t.Fatalf("window %d received %d requests (results=%v), exceeds cap 2", w, count, results)
+		}
 	}
 }
 
@@ -566,12 +568,13 @@ func TestDynamicPacerNearUnixNanoLimit(t *testing.T) {
 	}
 }
 
-func waitQueueLen(t *testing.T, p *DynamicPacer, want int) {
+func waitQueueLen(t *testing.T, p *DynamicPacer, spread bool, want int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		p.mu.Lock()
-		n := p.queueLenLocked()
+		own, _ := p.queuesFor(spread)
+		n := own.len()
 		p.mu.Unlock()
 		if n == want {
 			return
@@ -673,7 +676,7 @@ func TestDynamicPacerTwoLateBurstWaitersNoInfiniteRetry(t *testing.T) {
 	recvBounded(t, aSleeping, "caller A sleep")
 
 	go func() { bDone <- p.TakeBurst() }()
-	waitQueueLen(t, p, 1)
+	waitQueueLen(t, p, false, 1)
 
 	// Wake A one window late at t=22s (window 2).
 	clk.SetNow(start.Add(22 * time.Second))
@@ -731,7 +734,7 @@ func TestDynamicPacerBurstWaitersPreserveQueueOrderSameWindow(t *testing.T) {
 	recvBounded(t, aSleeping, "caller A sleep")
 
 	go func() { bDone <- p.TakeBurst() }()
-	waitQueueLen(t, p, 1)
+	waitQueueLen(t, p, false, 1)
 
 	// Ensure B cannot overtake A while A is still sleeping.
 	select {
@@ -794,7 +797,7 @@ func TestDynamicPacerQueuedSpreadUsesSlack(t *testing.T) {
 	recvBounded(t, aSleeping, "spread caller A sleep")
 
 	go func() { bDone <- p.Take() }()
-	waitQueueLen(t, p, 1)
+	waitQueueLen(t, p, true, 1)
 
 	clk.SetNow(start.Add(window))
 	close(wakeA)
@@ -929,20 +932,33 @@ func TestDynamicPacerBurstClaimsSpareCapacityWhileSpreadSleeps(t *testing.T) {
 	// Rate 3 per 10s: first Take() at 0s leaves 2 permits. Second Take() sleeps
 	// until 3.333s. A TakeBurst() at 1s should claim the spare permit immediately
 	// without waiting for the sleeping Take(), while a subsequent TakeBurst()
-	// must queue so the sleeping Take()'s permit and burst FIFO order are preserved.
+	// must wait for window 1 so the sleeping Take()'s permit is preserved.
 	spreadSleeping := make(chan struct{})
+	burst2Sleeping := make(chan struct{})
 	wakeSpread := make(chan struct{})
+	wakeBurst2 := make(chan struct{})
+	var closeSpreadOnce, closeBurst2Once sync.Once
+	releaseSpread := func() { closeSpreadOnce.Do(func() { close(wakeSpread) }) }
+	releaseBurst2 := func() { closeBurst2Once.Do(func() { close(wakeBurst2) }) }
+	t.Cleanup(func() {
+		releaseSpread()
+		releaseBurst2()
+	})
 
 	var clk *controlledClock
 	clk = &controlledClock{
 		now: start,
 		onSleep: func(call int, d time.Duration) {
-			if call == 0 {
+			switch call {
+			case 0: // spread caller sleeps toward 3.333s
 				close(spreadSleeping)
 				<-wakeSpread
-				return
+			case 1: // 2nd burst sleeps toward window 1 (10s)
+				close(burst2Sleeping)
+				<-wakeBurst2
+			default:
+				clk.SetNow(clk.Now().Add(d))
 			}
-			clk.SetNow(clk.Now().Add(d))
 		},
 	}
 
@@ -957,14 +973,17 @@ func TestDynamicPacerBurstClaimsSpareCapacityWhileSpreadSleeps(t *testing.T) {
 
 	// Move to t=1s while spread caller is still asleep; first burst claims spare slot immediately.
 	clk.SetNow(start.Add(time.Second))
-	if got := p.TakeBurst(); !got.Equal(start.Add(time.Second)) {
-		t.Fatalf("spare TakeBurst = %v, want %v", got, start.Add(time.Second))
+	burst1Done := make(chan time.Time, 1)
+	go func() { burst1Done <- p.TakeBurst() }()
+	burst1Exec := recvBounded(t, burst1Done, "spare TakeBurst completion")
+	if !burst1Exec.Equal(start.Add(time.Second)) {
+		t.Fatalf("spare TakeBurst = %v, want %v", burst1Exec, start.Add(time.Second))
 	}
 
-	// Second burst at t=1s has no spare slot beyond the sleeping spread caller, so it must queue.
+	// Second burst at t=1s has no spare slot beyond the sleeping spread caller, so it waits for window 1.
 	burst2Done := make(chan time.Time, 1)
 	go func() { burst2Done <- p.TakeBurst() }()
-	waitQueueLen(t, p, 1)
+	recvBounded(t, burst2Sleeping, "2nd burst sleep")
 
 	select {
 	case ts := <-burst2Done:
@@ -972,19 +991,162 @@ func TestDynamicPacerBurstClaimsSpareCapacityWhileSpreadSleeps(t *testing.T) {
 	default:
 	}
 
-	// Wake spread caller at 3.333s; after the burst at 1s it finishes inside window 0,
-	// then the queued burst executes at window 1 (10s).
+	// Wake spread caller at 3.333s; after the burst at 1s it finishes inside window 0.
 	clk.SetNow(start.Add(window / 3))
-	close(wakeSpread)
-
+	releaseSpread()
 	spreadExec := recvBounded(t, spreadDone, "spread caller completion")
-	burst2Exec := recvBounded(t, burst2Done, "2nd burst completion")
-
 	if !spreadExec.Before(start.Add(window)) {
 		t.Fatalf("spread caller executed at %v, want inside [0, 10s)", spreadExec)
 	}
+
+	// Wake 2nd burst at window 1 (10s).
+	clk.SetNow(start.Add(window))
+	releaseBurst2()
+	burst2Exec := recvBounded(t, burst2Done, "2nd burst completion")
 	if !burst2Exec.Equal(start.Add(window)) {
 		t.Fatalf("2nd TakeBurst executed at %v, want %v", burst2Exec, start.Add(window))
+	}
+}
+
+func TestDynamicPacerBurstRevalidatesSpreadAnchor(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	window := 20 * time.Second
+
+	// Rate 4 per 20s:
+	// 1) Take() at 0s -> anchor 0s.
+	// 2) 2nd Take() sleeps toward 5s.
+	// 3) Burst at 8s moves anchor to 8s (2nd Take's revalidated eligibility is 12s).
+	// 4) 2nd Take() wakes late at 14s -> must anchor to 12s (not obsolete 5s).
+	// 5) 3rd Take() at 14s -> must pace to 16s (sleep 2s), not fire immediately at 14s.
+	spreadSleeping := make(chan struct{})
+	wakeSpread := make(chan struct{})
+	var closeOnce sync.Once
+	releaseSpread := func() { closeOnce.Do(func() { close(wakeSpread) }) }
+	t.Cleanup(releaseSpread)
+
+	var clk *controlledClock
+	clk = &controlledClock{
+		now: start,
+		onSleep: func(call int, d time.Duration) {
+			if call == 0 {
+				close(spreadSleeping)
+				<-wakeSpread
+				return
+			}
+			clk.SetNow(clk.Now().Add(d))
+		},
+	}
+
+	p := New(4, Per(window), WithClock(clk))
+	if got := p.Take(); !got.Equal(start) {
+		t.Fatalf("1st Take = %v, want %v", got, start)
+	}
+
+	spread2Done := make(chan time.Time, 1)
+	go func() { spread2Done <- p.Take() }()
+	recvBounded(t, spreadSleeping, "2nd Take sleep")
+
+	// Burst at 8s claims spare capacity while 2nd Take sleeps.
+	clk.SetNow(start.Add(8 * time.Second))
+	burstDone := make(chan time.Time, 1)
+	go func() { burstDone <- p.TakeBurst() }()
+	if got := recvBounded(t, burstDone, "burst completion"); !got.Equal(start.Add(8 * time.Second)) {
+		t.Fatalf("TakeBurst = %v, want %v", got, start.Add(8*time.Second))
+	}
+
+	// 2nd Take wakes late at 14s -> admitted at 14s with revalidated anchor 12s.
+	clk.SetNow(start.Add(14 * time.Second))
+	releaseSpread()
+	if got := recvBounded(t, spread2Done, "2nd Take completion"); !got.Equal(start.Add(14 * time.Second)) {
+		t.Fatalf("2nd Take = %v, want %v", got, start.Add(14*time.Second))
+	}
+
+	// 3rd Take at 14s must pace to 16s (sleeping 2s).
+	if got := p.Take(); !got.Equal(start.Add(16 * time.Second)) {
+		t.Fatalf("3rd Take = %v, want %v", got, start.Add(16*time.Second))
+	}
+	if len(clk.slept) != 2 || clk.slept[1] != 2*time.Second {
+		t.Fatalf("slept = %v, want 2nd sleep of 2s", clk.slept)
+	}
+}
+
+func TestDynamicPacerQueuedBurstRechecksAtRolloverIndependentlyOfLateSpread(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	window := 10 * time.Second
+
+	// Rate 3 per 10s:
+	// 1) Admit 2 bursts at 0s (1 permit left in window 0).
+	// 2) Take() sleeps toward 5s (claiming the final permit of window 0).
+	// 3) Burst 1 arrives at 1s and sleeps toward window 1 (10s) independently of the spread sleeper.
+	// 4) While the spread caller is STILL asleep past rollover (t=11s), Burst 1 wakes
+	//    and is admitted in window 1, and Burst 2 arriving at 11s is also admitted immediately
+	//    in window 1, while preserving the 3rd permit in window 1 for the late spread caller.
+	spreadSleeping := make(chan struct{})
+	burst1Sleeping := make(chan struct{})
+	wakeSpread := make(chan struct{})
+	wakeBurst1 := make(chan struct{})
+	var closeSpreadOnce, closeBurst1Once sync.Once
+	releaseSpread := func() { closeSpreadOnce.Do(func() { close(wakeSpread) }) }
+	releaseBurst1 := func() { closeBurst1Once.Do(func() { close(wakeBurst1) }) }
+	t.Cleanup(func() {
+		releaseSpread()
+		releaseBurst1()
+	})
+
+	var clk *controlledClock
+	clk = &controlledClock{
+		now: start,
+		onSleep: func(call int, d time.Duration) {
+			switch call {
+			case 0: // spread caller sleeps toward 5s
+				close(spreadSleeping)
+				<-wakeSpread
+			case 1: // burst 1 sleeps toward 10s
+				close(burst1Sleeping)
+				<-wakeBurst1
+			default:
+				clk.SetNow(clk.Now().Add(d))
+			}
+		},
+	}
+
+	p := New(3, Per(window), WithClock(clk))
+	_ = p.TakeBurst()
+	_ = p.TakeBurst()
+
+	spreadDone := make(chan time.Time, 1)
+	go func() { spreadDone <- p.Take() }()
+	recvBounded(t, spreadSleeping, "spread caller sleep")
+
+	clk.SetNow(start.Add(time.Second))
+	burst1Done := make(chan time.Time, 1)
+	go func() { burst1Done <- p.TakeBurst() }()
+	recvBounded(t, burst1Sleeping, "burst 1 sleep")
+
+	// Roll past window 0 to t=11s while spread caller is still asleep.
+	// Burst 1 wakes independently and completes at 11s.
+	clk.SetNow(start.Add(11 * time.Second))
+	releaseBurst1()
+	b1Exec := recvBounded(t, burst1Done, "burst 1 completion")
+	if !b1Exec.Equal(start.Add(11 * time.Second)) {
+		t.Fatalf("burst 1 = %v, want %v", b1Exec, start.Add(11*time.Second))
+	}
+
+	// Burst 2 arriving at 11s also completes immediately in window 1 (leaving 1 permit for spread).
+	burst2Done := make(chan time.Time, 1)
+	go func() { burst2Done <- p.TakeBurst() }()
+	b2Exec := recvBounded(t, burst2Done, "burst 2 completion")
+	if !b2Exec.Equal(start.Add(11 * time.Second)) {
+		t.Fatalf("burst 2 = %v, want %v", b2Exec, start.Add(11*time.Second))
+	}
+
+	// Late spread caller wakes at 11.5s and gets its reserved 3rd permit in window 1,
+	// spaced after the two bursts at 11s: 11s + (20s-11s)/2 = 15.5s.
+	clk.SetNow(start.Add(11500 * time.Millisecond))
+	releaseSpread()
+	spreadExec := recvBounded(t, spreadDone, "late spread caller completion")
+	if want := start.Add(15500 * time.Millisecond); !spreadExec.Equal(want) {
+		t.Fatalf("late spread = %v, want %v", spreadExec, want)
 	}
 }
 

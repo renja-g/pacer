@@ -75,6 +75,73 @@ func WithSlack(slack int) Option {
 	}
 }
 
+type turnEntry struct {
+	seq uint64
+	ch  chan struct{}
+}
+
+type turnQueue struct {
+	busy    bool
+	headSeq uint64
+	entries []turnEntry
+	head    int
+}
+
+func (q *turnQueue) len() int {
+	return len(q.entries) - q.head
+}
+
+func (q *turnQueue) countBefore(seq uint64) int {
+	if !q.busy {
+		return 0
+	}
+	n := 0
+	if q.headSeq < seq {
+		n++
+	}
+	for i := q.head; i < len(q.entries); i++ {
+		if q.entries[i].seq < seq {
+			n++
+		} else {
+			break
+		}
+	}
+	return n
+}
+
+func (q *turnQueue) acquire(seq uint64) chan struct{} {
+	if !q.busy {
+		q.busy = true
+		q.headSeq = seq
+		return nil
+	}
+	ch := make(chan struct{})
+	q.entries = append(q.entries, turnEntry{seq: seq, ch: ch})
+	return ch
+}
+
+func (q *turnQueue) release() chan struct{} {
+	if q.head < len(q.entries) {
+		next := q.entries[q.head]
+		q.entries[q.head] = turnEntry{}
+		q.head++
+		q.headSeq = next.seq
+		if q.head == len(q.entries) {
+			q.entries = q.entries[:0]
+			q.head = 0
+		} else if q.head >= 64 && q.head*2 >= len(q.entries) {
+			n := copy(q.entries, q.entries[q.head:])
+			clear(q.entries[n:])
+			q.entries = q.entries[:n]
+			q.head = 0
+		}
+		return next.ch
+	}
+	q.busy = false
+	q.headSeq = 0
+	return nil
+}
+
 // DynamicPacer ensures requests are evenly distributed over the remaining
 // time in a fixed window, adjusting automatically after idle periods.
 type DynamicPacer struct {
@@ -91,12 +158,13 @@ type DynamicPacer struct {
 	slackRemaining int
 	clock          Clock
 
-	// FIFO baton: at most one caller actively sleeps/paces at a time while
-	// queued callers wait in arrival order on their channel.
-	busy         bool
-	burstPending int
-	queue        []chan struct{}
-	queueHead    int
+	// Separate FIFO turn queues for spread (Take) and burst (TakeBurst) callers,
+	// ordered by arrival seq so bursts can claim spare capacity and recheck on
+	// window rollover independently of sleeping spread callers without stealing
+	// permits from earlier waiters.
+	nextSeq uint64
+	spreadQ turnQueue
+	burstQ  turnQueue
 }
 
 // New creates a new pacer for the given rate.
@@ -161,10 +229,17 @@ func (s *DynamicPacer) activeClock() Clock {
 	return s.clock
 }
 
+func (s *DynamicPacer) queuesFor(spread bool) (own, other *turnQueue) {
+	if spread {
+		return &s.spreadQ, &s.burstQ
+	}
+	return &s.burstQ, &s.spreadQ
+}
+
 func (s *DynamicPacer) take(spread bool) time.Time {
 	clock := s.activeClock()
 
-	admitted, now, target, waitCh := s.acquireOrAdmit(clock, spread)
+	admitted, now, target, seq, waitCh := s.acquireOrAdmit(clock, spread)
 	if admitted {
 		return now
 	}
@@ -184,7 +259,7 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 	}
 
 	for {
-		ok, cur, nextTarget := s.tryAdmitWithClock(clock, spread, waited, waitedTarget)
+		ok, cur, nextTarget := s.tryAdmitWithClock(clock, spread, seq, waited, waitedTarget)
 		if ok {
 			return cur
 		}
@@ -196,79 +271,47 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 	}
 }
 
-func (s *DynamicPacer) queueLenLocked() int {
-	return len(s.queue) - s.queueHead
-}
-
-func (s *DynamicPacer) acquireOrAdmit(clock Clock, spread bool) (admitted bool, now, target time.Time, waitCh chan struct{}) {
+func (s *DynamicPacer) acquireOrAdmit(clock Clock, spread bool) (admitted bool, now, target time.Time, seq uint64, waitCh chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.busy {
-		// Allow TakeBurst to claim spare capacity while a spread caller sleeps,
-		// as long as no earlier burst caller is waiting and enough permits remain
-		// for the active head and all queued waiters.
-		if !spread && s.burstPending == 0 {
-			now = clock.Now()
-			s.advanceWindowLocked(now)
-			if !now.Before(s.windowStart) && s.maxRequests-s.requestsDone > 1+s.queueLenLocked() {
-				s.admitLocked(now, false, false, time.Time{})
-				return true, now, time.Time{}, nil
-			}
-		}
-		if !spread {
-			s.burstPending++
-		}
-		waitCh = make(chan struct{})
-		s.queue = append(s.queue, waitCh)
-		return false, time.Time{}, time.Time{}, waitCh
+	own, other := s.queuesFor(spread)
+	if own.busy {
+		s.nextSeq++
+		seq = s.nextSeq
+		waitCh = own.acquire(seq)
+		return false, time.Time{}, time.Time{}, seq, waitCh
 	}
 
 	now = clock.Now()
-	if ok, nextTarget := s.tryAdmitLocked(now, spread, false, time.Time{}); ok {
-		return true, now, time.Time{}, nil
+	s.nextSeq++
+	seq = s.nextSeq
+	if ok, nextTarget := s.tryAdmitLocked(now, spread, false, time.Time{}, other.countBefore(seq)); ok {
+		return true, now, time.Time{}, 0, nil
 	} else {
-		s.busy = true
-		if !spread {
-			s.burstPending++
-		}
-		return false, now, nextTarget, nil
+		own.acquire(seq)
+		return false, now, nextTarget, seq, nil
 	}
 }
 
-func (s *DynamicPacer) tryAdmitWithClock(clock Clock, spread, waited bool, waitedTarget time.Time) (bool, time.Time, time.Time) {
+func (s *DynamicPacer) tryAdmitWithClock(clock Clock, spread bool, seq uint64, waited bool, waitedTarget time.Time) (bool, time.Time, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	_, other := s.queuesFor(spread)
 	now := clock.Now()
-	ok, target := s.tryAdmitLocked(now, spread, waited, waitedTarget)
+	ok, target := s.tryAdmitLocked(now, spread, waited, waitedTarget, other.countBefore(seq))
 	return ok, now, target
 }
 
 func (s *DynamicPacer) releaseTurn(spread bool) {
 	s.mu.Lock()
-	if !spread {
-		s.burstPending--
-	}
-	if s.queueHead < len(s.queue) {
-		next := s.queue[s.queueHead]
-		s.queue[s.queueHead] = nil
-		s.queueHead++
-		if s.queueHead == len(s.queue) {
-			s.queue = s.queue[:0]
-			s.queueHead = 0
-		} else if s.queueHead >= 64 && s.queueHead*2 >= len(s.queue) {
-			n := copy(s.queue, s.queue[s.queueHead:])
-			clear(s.queue[n:])
-			s.queue = s.queue[:n]
-			s.queueHead = 0
-		}
-		s.mu.Unlock()
-		close(next)
-		return
-	}
-	s.busy = false
+	own, _ := s.queuesFor(spread)
+	next := own.release()
 	s.mu.Unlock()
+	if next != nil {
+		close(next)
+	}
 }
 
 func (s *DynamicPacer) advanceWindowLocked(now time.Time) {
@@ -317,12 +360,12 @@ func (s *DynamicPacer) admitLocked(now time.Time, spread, waited bool, waitedTar
 	s.hasLastRequest = true
 }
 
-func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, waited bool, waitedTarget time.Time) (admitted bool, target time.Time) {
+func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, waited bool, waitedTarget time.Time, reservedForOther int) (admitted bool, target time.Time) {
 	// 1. Shift window if current time has passed the active window boundary.
 	s.advanceWindowLocked(now)
 
-	requestsLeft := s.maxRequests - s.requestsDone
-	if requestsLeft <= 0 {
+	available := s.maxRequests - s.requestsDone - reservedForOther
+	if available <= 0 {
 		return false, s.windowEnd
 	}
 
@@ -341,19 +384,24 @@ func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, waited bool, waited
 	}
 
 	// 2. Dynamic spacing within the current window.
-	// Divide remaining time by (requestsLeft + 1) so the final request leaves
+	// Divide remaining time by (available + 1) so the final request leaves
 	// one full spacing interval before windowEnd.
 	targetTime := effectiveNow
+	anchorTarget := waitedTarget
 	if s.hasLastRequest {
 		timeLeft := s.windowEnd.Sub(s.lastRequestAt)
 		var interval time.Duration
-		if timeLeft > 0 && requestsLeft < math.MaxInt64 {
-			interval = timeLeft / time.Duration(requestsLeft+1)
+		if timeLeft > 0 {
+			interval = timeLeft / time.Duration(available+1)
 		}
-		targetTime = s.lastRequestAt.Add(interval)
-		if maxTarget := s.windowEnd.Add(-time.Nanosecond); targetTime.After(maxTarget) {
-			targetTime = maxTarget
+		scheduled := s.lastRequestAt.Add(interval)
+		if maxTarget := s.windowEnd.Add(-time.Nanosecond); scheduled.After(maxTarget) {
+			scheduled = maxTarget
 		}
+		if scheduled.After(anchorTarget) {
+			anchorTarget = scheduled
+		}
+		targetTime = scheduled
 		if targetTime.Before(effectiveNow) {
 			targetTime = effectiveNow
 		}
@@ -367,7 +415,7 @@ func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, waited bool, waited
 	}
 
 	if !targetTime.After(now) {
-		s.admitLocked(now, true, waited, waitedTarget)
+		s.admitLocked(now, true, waited, anchorTarget)
 		return true, now
 	}
 	if s.slackRemaining > 0 {
