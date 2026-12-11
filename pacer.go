@@ -16,6 +16,7 @@ package pacer
 
 import (
 	"math"
+	"math/bits"
 	"sync"
 	"time"
 )
@@ -90,11 +91,10 @@ type DynamicPacer struct {
 	slackRemaining int
 	clock          Clock
 
-	waiters []*waiter
-}
-
-type waiter struct {
-	spread bool
+	// FIFO baton: at most one caller actively sleeps/paces at a time while
+	// queued callers wait in arrival order on their channel.
+	busy  bool
+	queue []chan struct{}
 }
 
 // New creates a new pacer for the given rate.
@@ -121,10 +121,7 @@ func New(rate int, opts ...Option) *DynamicPacer {
 	}
 
 	now := cfg.clock.Now()
-	windowEnd := now.Add(cfg.per)
-	if !windowEnd.After(now) {
-		panic("pacer: window overflows time range")
-	}
+	windowEnd := mustAddWindow(now, cfg.per)
 
 	return &DynamicPacer{
 		windowSize:     cfg.per,
@@ -135,6 +132,14 @@ func New(rate int, opts ...Option) *DynamicPacer {
 		slackRemaining: cfg.slack,
 		clock:          cfg.clock,
 	}
+}
+
+func mustAddWindow(start time.Time, d time.Duration) time.Time {
+	end := start.Add(d)
+	if !end.After(start) || end.Sub(start) != d {
+		panic("pacer: window overflows time range")
+	}
+	return end
 }
 
 // Take blocks until the calculated interval passes and returns the execution time.
@@ -156,166 +161,137 @@ func (s *DynamicPacer) activeClock() Clock {
 
 func (s *DynamicPacer) take(spread bool) time.Time {
 	clock := s.activeClock()
-	var w *waiter
-	defer func() {
-		if w != nil {
-			s.removeWaiter(w)
+
+	admitted, now, target, waitCh := s.acquireOrAdmit(clock, spread)
+	if admitted {
+		return now
+	}
+	if waitCh != nil {
+		<-waitCh
+	}
+	defer s.releaseTurn()
+
+	var waited bool
+	var waitedTarget time.Time
+	if waitCh == nil {
+		waited = true
+		waitedTarget = target
+		if remaining := target.Sub(now); remaining > 0 {
+			clock.Sleep(remaining)
 		}
-	}()
+	}
 
 	for {
-		admitted, now, target := s.step(clock, spread, &w)
-		if admitted {
-			w = nil
-			return now
+		ok, cur, nextTarget := s.tryAdmitWithClock(clock, spread, waited, waitedTarget)
+		if ok {
+			return cur
 		}
-
-		// target.Sub(now) saturates at math.MaxInt64, naturally chunking waits
-		// longer than a single time.Duration (~292 years).
-		if remaining := target.Sub(now); remaining > 0 {
+		waited = true
+		waitedTarget = nextTarget
+		if remaining := nextTarget.Sub(cur); remaining > 0 {
 			clock.Sleep(remaining)
 		}
 	}
 }
 
-func (s *DynamicPacer) step(clock Clock, spread bool, wp **waiter) (admitted bool, now time.Time, target time.Time) {
+func (s *DynamicPacer) acquireOrAdmit(clock Clock, spread bool) (admitted bool, now, target time.Time, waitCh chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.busy {
+		waitCh = make(chan struct{})
+		s.queue = append(s.queue, waitCh)
+		return false, time.Time{}, time.Time{}, waitCh
+	}
 
 	now = clock.Now()
-	admitted, target = s.tryAdmitOrPlanLocked(now, spread, wp)
-	return admitted, now, target
+	if ok, nextTarget := s.tryAdmitLocked(now, spread, false, time.Time{}); ok {
+		return true, now, time.Time{}, nil
+	} else {
+		s.busy = true
+		return false, now, nextTarget, nil
+	}
 }
 
-func (s *DynamicPacer) removeWaiter(w *waiter) {
+func (s *DynamicPacer) tryAdmitWithClock(clock Clock, spread, waited bool, waitedTarget time.Time) (bool, time.Time, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.removeWaiterLocked(w)
+
+	now := clock.Now()
+	ok, target := s.tryAdmitLocked(now, spread, waited, waitedTarget)
+	return ok, now, target
 }
 
-func (s *DynamicPacer) removeWaiterLocked(w *waiter) {
-	if w == nil {
+func (s *DynamicPacer) releaseTurn() {
+	s.mu.Lock()
+	if len(s.queue) > 0 {
+		next := s.queue[0]
+		copy(s.queue, s.queue[1:])
+		s.queue[len(s.queue)-1] = nil
+		s.queue = s.queue[:len(s.queue)-1]
+		s.mu.Unlock()
+		close(next)
 		return
 	}
-	for i, cur := range s.waiters {
-		if cur == w {
-			copy(s.waiters[i:], s.waiters[i+1:])
-			s.waiters[len(s.waiters)-1] = nil
-			s.waiters = s.waiters[:len(s.waiters)-1]
-			return
-		}
-	}
-}
-
-func (s *DynamicPacer) waitersAheadLocked(w *waiter) int {
-	if w == nil {
-		return len(s.waiters)
-	}
-	for i, cur := range s.waiters {
-		if cur == w {
-			return i
-		}
-	}
-	return len(s.waiters)
-}
-
-func (s *DynamicPacer) ensureQueuedLocked(spread bool, wp **waiter) {
-	if *wp != nil {
-		return
-	}
-	w := &waiter{spread: spread}
-	s.waiters = append(s.waiters, w)
-	*wp = w
-}
-
-func addWindows(start time.Time, windowSize time.Duration, count int) time.Time {
-	t := start
-	maxStep := int(math.MaxInt64 / int64(windowSize))
-	if maxStep <= 0 {
-		maxStep = 1
-	}
-	for count > 0 {
-		step := count
-		if step > maxStep {
-			step = maxStep
-		}
-		next := t.Add(time.Duration(step) * windowSize)
-		if !next.After(t) {
-			return t
-		}
-		t = next
-		count -= step
-	}
-	return t
+	s.busy = false
+	s.mu.Unlock()
 }
 
 func (s *DynamicPacer) advanceWindowLocked(now time.Time) {
 	if now.Before(s.windowEnd) {
 		return
 	}
+
 	var nextStart time.Time
 	if elapsed := now.Sub(s.windowStart); elapsed < math.MaxInt64 {
 		intervalsPassed := elapsed / s.windowSize
 		nextStart = s.windowStart.Add(intervalsPassed * s.windowSize)
 	} else {
-		nextStart = now
+		// Preserve exact window phase across jumps >= math.MaxInt64 ns (~292 years).
+		dSec := uint64(now.Unix()) - uint64(s.windowStart.Unix())
+		dNsec := now.Nanosecond() - s.windowStart.Nanosecond()
+		if dNsec < 0 {
+			dSec--
+			dNsec += 1_000_000_000
+		}
+		hi, lo := bits.Mul64(dSec, 1_000_000_000)
+		lo, carry := bits.Add64(lo, uint64(dNsec), 0)
+		hi += carry
+		w := uint64(s.windowSize)
+		_, rem := bits.Div64(hi%w, lo, w)
+		nextStart = now.Add(-time.Duration(rem))
 	}
-	nextEnd := nextStart.Add(s.windowSize)
-	if !nextStart.After(s.windowStart) || !nextEnd.After(nextStart) {
-		// Reached upper time.Time boundary; avoid invalid or non-advancing windows.
-		s.windowStart = now
-		s.windowEnd = now
-	} else {
-		s.windowStart = nextStart
-		s.windowEnd = nextEnd
-	}
+
+	nextEnd := mustAddWindow(nextStart, s.windowSize)
+	s.windowStart = nextStart
+	s.windowEnd = nextEnd
 	s.requestsDone = 0
 	s.lastRequestAt = time.Time{}
 	s.hasLastRequest = false
 	s.slackRemaining = s.slack
 }
 
-func (s *DynamicPacer) admitLocked(now time.Time, w *waiter) {
-	s.removeWaiterLocked(w)
+func (s *DynamicPacer) admitLocked(now time.Time, waited bool, waitedTarget time.Time) {
+	anchor := now
+	if waited && !waitedTarget.Before(s.windowStart) && !waitedTarget.After(now) {
+		anchor = waitedTarget
+	}
 	s.requestsDone++
-	if !s.hasLastRequest || now.After(s.lastRequestAt) {
-		s.lastRequestAt = now
+	if !s.hasLastRequest || anchor.After(s.lastRequestAt) {
+		s.lastRequestAt = anchor
 	}
 	s.hasLastRequest = true
 }
 
-func (s *DynamicPacer) tryAdmitOrPlanLocked(now time.Time, spread bool, wp **waiter) (admitted bool, target time.Time) {
+func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, waited bool, waitedTarget time.Time) (admitted bool, target time.Time) {
 	// 1. Shift window if current time has passed the active window boundary.
 	s.advanceWindowLocked(now)
 
 	requestsLeft := s.maxRequests - s.requestsDone
-	ahead := s.waitersAheadLocked(*wp)
-
-	// 2. Current window has no capacity left for this waiter (after earlier queued waiters).
-	if ahead >= requestsLeft {
-		overflow := ahead - requestsLeft
-		windowsAhead := 1 + overflow/s.maxRequests
-		futureWindowStart := addWindows(s.windowStart, s.windowSize, windowsAhead)
-		target = futureWindowStart
-		if spread {
-			slotInWindow := overflow % s.maxRequests
-			slotInterval := s.windowSize / time.Duration(s.maxRequests)
-			if offset := time.Duration(slotInWindow) * slotInterval; offset > 0 {
-				if next := futureWindowStart.Add(offset); next.After(futureWindowStart) {
-					target = next
-				}
-			}
-		}
-		if !target.After(now) {
-			// Saturated at the upper time.Time boundary; admit rather than spin.
-			s.admitLocked(now, *wp)
-			return true, now
-		}
-		s.ensureQueuedLocked(spread, wp)
-		return false, target
+	if requestsLeft <= 0 {
+		return false, s.windowEnd
 	}
 
-	// 3. Wait if clock is currently before the active window start.
 	effectiveNow := now
 	beforeWindow := now.Before(s.windowStart)
 	if beforeWindow {
@@ -324,59 +300,42 @@ func (s *DynamicPacer) tryAdmitOrPlanLocked(now time.Time, spread bool, wp **wai
 
 	if !spread {
 		if beforeWindow {
-			s.ensureQueuedLocked(spread, wp)
 			return false, effectiveNow
 		}
-		s.admitLocked(now, *wp)
+		s.admitLocked(now, waited, waitedTarget)
 		return true, now
 	}
 
-	// 4. Dynamic spacing within the current window.
+	// 2. Dynamic spacing within the current window.
 	// Divide remaining time by (requestsLeft + 1) so the final request leaves
-	// one full spacing interval before windowEnd instead of colliding with the
-	// next window boundary on small timer overruns.
-	base := effectiveNow
-	if s.hasLastRequest && s.lastRequestAt.After(base) {
-		base = s.lastRequestAt
-	}
-	timeLeft := s.windowEnd.Sub(base)
-	if timeLeft < 0 {
-		timeLeft = 0
-	}
-
-	var targetTime time.Time
+	// one full spacing interval before windowEnd.
+	targetTime := effectiveNow
 	if s.hasLastRequest {
-		interval := timeLeft / time.Duration(requestsLeft+1)
-		targetTime = s.lastRequestAt.Add(time.Duration(ahead+1) * interval)
-	} else if ahead > 0 {
-		interval := timeLeft / time.Duration(requestsLeft)
-		targetTime = effectiveNow.Add(time.Duration(ahead) * interval)
-	} else {
-		targetTime = effectiveNow
-	}
-
-	if s.windowEnd.After(s.windowStart) {
-		maxTarget := s.windowEnd.Add(-time.Nanosecond)
-		if targetTime.After(maxTarget) {
+		timeLeft := s.windowEnd.Sub(s.lastRequestAt)
+		var interval time.Duration
+		if timeLeft > 0 && requestsLeft < math.MaxInt64 {
+			interval = timeLeft / time.Duration(requestsLeft+1)
+		}
+		targetTime = s.lastRequestAt.Add(interval)
+		if maxTarget := s.windowEnd.Add(-time.Nanosecond); targetTime.After(maxTarget) {
 			targetTime = maxTarget
 		}
-	}
-	if targetTime.Before(effectiveNow) {
-		targetTime = effectiveNow
+		if targetTime.Before(effectiveNow) {
+			targetTime = effectiveNow
+		}
 	}
 
 	if !beforeWindow {
 		if !targetTime.After(now) {
-			s.admitLocked(now, *wp)
+			s.admitLocked(now, waited, waitedTarget)
 			return true, now
 		}
-		if ahead == 0 && s.slackRemaining > 0 {
+		if s.slackRemaining > 0 {
 			s.slackRemaining--
-			s.admitLocked(now, *wp)
+			s.admitLocked(now, false, time.Time{})
 			return true, now
 		}
 	}
 
-	s.ensureQueuedLocked(spread, wp)
 	return false, targetTime
 }
