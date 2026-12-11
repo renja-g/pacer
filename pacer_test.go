@@ -572,12 +572,13 @@ func waitQueueLen(t *testing.T, p *DynamicPacer, spread bool, want int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		p.mu.Lock()
-		own, _ := p.queuesFor(spread)
-		n := own.len()
-		p.mu.Unlock()
-		if n == want {
-			return
+		if p.mu.TryLock() {
+			own, _ := p.queuesFor(spread)
+			n := own.len()
+			p.mu.Unlock()
+			if n == want {
+				return
+			}
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -1401,7 +1402,13 @@ func TestDynamicPacerOverdueSpreadNotStarvedByBoundaryBursts(t *testing.T) {
 
 	// Younger burst at window 1 boundary (1.0ms) claims the spare permit.
 	clk.SetNow(start.Add(window))
-	if got := p.TakeBurst(); !got.Equal(start.Add(window)) {
+	burstDone := make(chan time.Time, 1)
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		burstDone <- p.TakeBurst()
+	}()
+	if got := recvBounded(t, burstDone, "boundary TakeBurst completion"); !got.Equal(start.Add(window)) {
 		t.Fatalf("boundary TakeBurst = %v, want %v", got, start.Add(window))
 	}
 
@@ -1418,84 +1425,103 @@ func TestDynamicPacerOverdueSpreadNotStarvedByBoundaryBursts(t *testing.T) {
 }
 
 func TestDynamicPacerQueuedSpreadPreservesScheduledAnchor(t *testing.T) {
-	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	window := 10 * time.Millisecond
 
-	// Rate 4 per 10ms with a 5ms overrun on the 2nd caller:
-	// 1) 1st Take() at 0ms -> anchor 0ms.
-	// 2) 2nd Take() targets 2.5ms, wakes at 7.5ms -> anchor 2.5ms.
-	// 3) Queued 3rd Take() (due at 5ms) wakes from channel at 7.5ms -> must preserve
-	//    scheduled anchor 5ms (not 7.5ms) so queued 4th Take() (due at 7.5ms) also
-	//    admits at 7.5ms inside [0, 10ms) instead of sleeping into window 1.
-	c2Sleeping := make(chan struct{})
-	wakeC2 := make(chan struct{})
-	var closeOnce sync.Once
-	releaseC2 := func() { closeOnce.Do(func() { close(wakeC2) }) }
-
-	var clk *controlledClock
-	clk = &controlledClock{
-		now: start,
-		onSleep: func(call int, d time.Duration) {
-			if call == 0 {
-				close(c2Sleeping)
-				<-wakeC2
-				return
-			}
-			clk.SetNow(clk.Now().Add(d + 5*time.Millisecond))
+	cases := []struct {
+		name  string
+		start time.Time
+	}{
+		{
+			name:  "modern-timestamp",
+			start: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:  "before-zero-time",
+			start: time.Time{}.Add(-10 * time.Millisecond),
 		},
 	}
 
-	var workers sync.WaitGroup
-	t.Cleanup(func() {
-		releaseC2()
-		clk.SetNow(start.Add(100 * time.Millisecond))
-		waitGroupBounded(t, &workers, "queued-spread anchor workers")
-	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := tc.start
 
-	p := New(4, Per(window), WithClock(clk))
-	if got := p.Take(); !got.Equal(start) {
-		t.Fatalf("1st Take = %v, want %v", got, start)
-	}
+			// Rate 4 per 10ms with a 5ms overrun on the 2nd caller:
+			// 1) 1st Take() at 0ms -> anchor 0ms.
+			// 2) 2nd Take() targets 2.5ms, wakes at 7.5ms -> anchor 2.5ms.
+			// 3) Queued 3rd Take() (due at 5ms) wakes from channel at 7.5ms -> must preserve
+			//    scheduled anchor 5ms (not 7.5ms) so queued 4th Take() (due at 7.5ms) also
+			//    admits at 7.5ms inside [0, 10ms) instead of sleeping into window 1.
+			c2Sleeping := make(chan struct{})
+			wakeC2 := make(chan struct{})
+			var closeOnce sync.Once
+			releaseC2 := func() { closeOnce.Do(func() { close(wakeC2) }) }
 
-	c2Done := make(chan time.Time, 1)
-	c3Done := make(chan time.Time, 1)
-	c4Done := make(chan time.Time, 1)
+			var clk *controlledClock
+			clk = &controlledClock{
+				now: start,
+				onSleep: func(call int, d time.Duration) {
+					if call == 0 {
+						close(c2Sleeping)
+						<-wakeC2
+						return
+					}
+					clk.SetNow(clk.Now().Add(d + 5*time.Millisecond))
+				},
+			}
 
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
-		c2Done <- p.Take()
-	}()
-	recvBounded(t, c2Sleeping, "2nd Take sleep")
+			var workers sync.WaitGroup
+			t.Cleanup(func() {
+				releaseC2()
+				clk.SetNow(start.Add(100 * time.Millisecond))
+				waitGroupBounded(t, &workers, "queued-spread anchor workers")
+			})
 
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
-		c3Done <- p.Take()
-	}()
-	waitQueueLen(t, p, true, 1)
+			p := New(4, Per(window), WithClock(clk))
+			if got := p.Take(); !got.Equal(start) {
+				t.Fatalf("1st Take = %v, want %v", got, start)
+			}
 
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
-		c4Done <- p.Take()
-	}()
-	waitQueueLen(t, p, true, 2)
+			c2Done := make(chan time.Time, 1)
+			c3Done := make(chan time.Time, 1)
+			c4Done := make(chan time.Time, 1)
 
-	// 2nd caller wakes 5ms late at 7.5ms; 3rd and 4th are already due and must
-	// both admit at 7.5ms within [0, 10ms) without any extra sleep.
-	clk.SetNow(start.Add(7500 * time.Microsecond))
-	releaseC2()
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				c2Done <- p.Take()
+			}()
+			recvBounded(t, c2Sleeping, "2nd Take sleep")
 
-	want := start.Add(7500 * time.Microsecond)
-	for name, ch := range map[string]chan time.Time{"2nd": c2Done, "3rd": c3Done, "4th": c4Done} {
-		got := recvBounded(t, ch, name+" Take completion")
-		if !got.Equal(want) {
-			t.Fatalf("%s Take = %v, want %v (inside window 0)", name, got, want)
-		}
-	}
-	if len(clk.slept) != 1 {
-		t.Fatalf("slept = %v, want only 1 sleep (4th caller should not be pushed to next window)", clk.slept)
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				c3Done <- p.Take()
+			}()
+			waitQueueLen(t, p, true, 1)
+
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				c4Done <- p.Take()
+			}()
+			waitQueueLen(t, p, true, 2)
+
+			// 2nd caller wakes 5ms late at 7.5ms; 3rd and 4th are already due and must
+			// both admit at 7.5ms within [0, 10ms) without any extra sleep.
+			clk.SetNow(start.Add(7500 * time.Microsecond))
+			releaseC2()
+
+			want := start.Add(7500 * time.Microsecond)
+			for name, ch := range map[string]chan time.Time{"2nd": c2Done, "3rd": c3Done, "4th": c4Done} {
+				got := recvBounded(t, ch, name+" Take completion")
+				if !got.Equal(want) {
+					t.Fatalf("%s Take = %v, want %v (inside window 0)", name, got, want)
+				}
+			}
+			if len(clk.slept) != 1 {
+				t.Fatalf("slept = %v, want only 1 sleep (4th caller should not be pushed to next window)", clk.slept)
+			}
+		})
 	}
 }
 

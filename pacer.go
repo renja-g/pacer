@@ -368,9 +368,9 @@ func (s *DynamicPacer) advanceWindowLocked(now time.Time) {
 	s.slackRemaining = s.slack
 }
 
-func (s *DynamicPacer) admitLocked(now time.Time, spread, backlogged bool, anchorTarget time.Time) {
+func (s *DynamicPacer) admitLocked(now time.Time, spread, useAnchor bool, anchorTarget time.Time) {
 	anchor := now
-	if spread && backlogged && !anchorTarget.Before(s.windowStart) && !anchorTarget.After(now) {
+	if spread && useAnchor && !anchorTarget.Before(s.windowStart) && !anchorTarget.After(now) {
 		anchor = anchorTarget
 	}
 	s.requestsDone++
@@ -399,7 +399,7 @@ func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, backlogged, timerWa
 		if beforeWindow {
 			return false, effectiveNow
 		}
-		s.admitLocked(now, false, backlogged, waitedTarget)
+		s.admitLocked(now, false, false, time.Time{})
 		return true, now
 	}
 
@@ -416,6 +416,7 @@ func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, backlogged, timerWa
 	// one full spacing interval before windowEnd.
 	targetTime := effectiveNow
 	anchorTarget := waitedTarget
+	hasAnchor := timerWaited
 	if s.hasLastRequest {
 		timeLeft := s.windowEnd.Sub(s.lastRequestAt)
 		var interval time.Duration
@@ -426,8 +427,9 @@ func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, backlogged, timerWa
 		if maxTarget := s.windowEnd.Add(-time.Nanosecond); scheduled.After(maxTarget) {
 			scheduled = maxTarget
 		}
-		if scheduled.After(anchorTarget) {
+		if !hasAnchor || scheduled.After(anchorTarget) {
 			anchorTarget = scheduled
+			hasAnchor = true
 		}
 		targetTime = scheduled
 		if targetTime.Before(effectiveNow) {
@@ -443,7 +445,7 @@ func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, backlogged, timerWa
 	}
 
 	if !targetTime.After(now) {
-		s.admitLocked(now, true, backlogged, anchorTarget)
+		s.admitLocked(now, true, backlogged && hasAnchor, anchorTarget)
 		return true, now
 	}
 	if s.slackRemaining > 0 {
