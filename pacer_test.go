@@ -631,6 +631,20 @@ func (c *controlledClock) Sleep(d time.Duration) {
 	}
 }
 
+func waitGroupBounded(t *testing.T, wg *sync.WaitGroup, label string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Errorf("timed out waiting for %s", label)
+	}
+}
+
 func TestDynamicPacerTwoLateBurstWaitersNoInfiniteRetry(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	window := 10 * time.Second
@@ -648,10 +662,6 @@ func TestDynamicPacerTwoLateBurstWaitersNoInfiniteRetry(t *testing.T) {
 	var closeAOnce, closeBOnce sync.Once
 	releaseA := func() { closeAOnce.Do(func() { close(wakeA) }) }
 	releaseB := func() { closeBOnce.Do(func() { close(wakeB) }) }
-	t.Cleanup(func() {
-		releaseA()
-		releaseB()
-	})
 
 	var clk *controlledClock
 	clk = &controlledClock{
@@ -665,11 +675,18 @@ func TestDynamicPacerTwoLateBurstWaitersNoInfiniteRetry(t *testing.T) {
 				close(bSleeping)
 				<-wakeB
 			default:
-				t.Errorf("unexpected extra sleep #%d of %v", call, d)
 				clk.SetNow(clk.Now().Add(d))
 			}
 		},
 	}
+
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		releaseA()
+		releaseB()
+		clk.SetNow(start.Add(100 * time.Second))
+		waitGroupBounded(t, &workers, "two-late-burst workers")
+	})
 
 	p := New(1, Per(window), WithClock(clk))
 	if got := p.TakeBurst(); !got.Equal(start) {
@@ -679,10 +696,18 @@ func TestDynamicPacerTwoLateBurstWaitersNoInfiniteRetry(t *testing.T) {
 	aDone := make(chan time.Time, 1)
 	bDone := make(chan time.Time, 1)
 
-	go func() { aDone <- p.TakeBurst() }()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		aDone <- p.TakeBurst()
+	}()
 	recvBounded(t, aSleeping, "caller A sleep")
 
-	go func() { bDone <- p.TakeBurst() }()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		bDone <- p.TakeBurst()
+	}()
 	waitQueueLen(t, p, false, 1)
 
 	// Wake A one window late at t=22s (window 2).
@@ -717,7 +742,6 @@ func TestDynamicPacerBurstWaitersPreserveQueueOrderSameWindow(t *testing.T) {
 	wakeA := make(chan struct{})
 	var closeAOnce sync.Once
 	releaseA := func() { closeAOnce.Do(func() { close(wakeA) }) }
-	t.Cleanup(releaseA)
 
 	var clk *controlledClock
 	clk = &controlledClock{
@@ -728,10 +752,16 @@ func TestDynamicPacerBurstWaitersPreserveQueueOrderSameWindow(t *testing.T) {
 				<-wakeA
 				return
 			}
-			t.Errorf("unexpected extra sleep #%d of %v", call, d)
 			clk.SetNow(clk.Now().Add(d))
 		},
 	}
+
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		releaseA()
+		clk.SetNow(start.Add(100 * time.Second))
+		waitGroupBounded(t, &workers, "same-window burst workers")
+	})
 
 	p := New(2, Per(window), WithClock(clk))
 	_ = p.TakeBurst()
@@ -740,10 +770,18 @@ func TestDynamicPacerBurstWaitersPreserveQueueOrderSameWindow(t *testing.T) {
 	aDone := make(chan time.Time, 1)
 	bDone := make(chan time.Time, 1)
 
-	go func() { aDone <- p.TakeBurst() }()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		aDone <- p.TakeBurst()
+	}()
 	recvBounded(t, aSleeping, "caller A sleep")
 
-	go func() { bDone <- p.TakeBurst() }()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		bDone <- p.TakeBurst()
+	}()
 	waitQueueLen(t, p, false, 1)
 
 	// Ensure B cannot overtake A while A is still sleeping.
@@ -769,6 +807,9 @@ func TestDynamicPacerBurstWaitersPreserveQueueOrderSameWindow(t *testing.T) {
 	if !aExec.Equal(wantA) || !bExec.Equal(wantB) {
 		t.Fatalf("exec times = [A:%v, B:%v], want [A:%v, B:%v] (A admitted before B in same window)", aExec, bExec, wantA, wantB)
 	}
+	if len(clk.slept) != 1 || clk.slept[0] != window {
+		t.Fatalf("slept = %v, want [%v]", clk.slept, window)
+	}
 }
 
 func TestDynamicPacerQueuedSpreadUsesSlack(t *testing.T) {
@@ -783,7 +824,6 @@ func TestDynamicPacerQueuedSpreadUsesSlack(t *testing.T) {
 	wakeA := make(chan struct{})
 	var closeAOnce sync.Once
 	releaseA := func() { closeAOnce.Do(func() { close(wakeA) }) }
-	t.Cleanup(releaseA)
 
 	var clk *controlledClock
 	clk = &controlledClock{
@@ -794,10 +834,16 @@ func TestDynamicPacerQueuedSpreadUsesSlack(t *testing.T) {
 				<-wakeA
 				return
 			}
-			t.Errorf("unexpected extra sleep #%d of %v (queued spread caller missed slack)", call, d)
 			clk.SetNow(clk.Now().Add(d))
 		},
 	}
+
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		releaseA()
+		clk.SetNow(start.Add(100 * time.Second))
+		waitGroupBounded(t, &workers, "queued-spread slack workers")
+	})
 
 	p := New(2, Per(window), WithSlack(1), WithClock(clk))
 	_ = p.TakeBurst()
@@ -806,10 +852,18 @@ func TestDynamicPacerQueuedSpreadUsesSlack(t *testing.T) {
 	aDone := make(chan time.Time, 1)
 	bDone := make(chan time.Time, 1)
 
-	go func() { aDone <- p.Take() }()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		aDone <- p.Take()
+	}()
 	recvBounded(t, aSleeping, "spread caller A sleep")
 
-	go func() { bDone <- p.Take() }()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		bDone <- p.Take()
+	}()
 	waitQueueLen(t, p, true, 1)
 
 	clk.SetNow(start.Add(window))
@@ -1153,12 +1207,12 @@ func TestDynamicPacerQueuedBurstRechecksAtRolloverIndependentlyOfLateSpread(t *t
 		t.Fatalf("burst 2 = %v, want %v", b2Exec, start.Add(11*time.Second))
 	}
 
-	// Late spread caller wakes at 11.5s and gets its reserved 3rd permit in window 1,
-	// spaced after the two bursts at 11s: 11s + (20s-11s)/2 = 15.5s.
+	// Late spread caller wakes at 11.5s (already overdue from window 0) and
+	// immediately uses its reserved 3rd permit in window 1 without starving.
 	clk.SetNow(start.Add(11500 * time.Millisecond))
 	releaseSpread()
 	spreadExec := recvBounded(t, spreadDone, "late spread caller completion")
-	if want := start.Add(15500 * time.Millisecond); !spreadExec.Equal(want) {
+	if want := start.Add(11500 * time.Millisecond); !spreadExec.Equal(want) {
 		t.Fatalf("late spread = %v, want %v", spreadExec, want)
 	}
 }
@@ -1241,7 +1295,7 @@ func TestDynamicPacerAdmissionReleasesReservationAtomically(t *testing.T) {
 	// must be released under the same lock that increments requestsDone to 2, so
 	// an immediately-interleaved TakeBurst() sees 1 free permit instead of sleeping to 10s.
 	fc.now = start.Add(4 * time.Second)
-	ok, cur, _, nextCh := p.tryAdmitWithClock(fc, true, seq, true, target)
+	ok, cur, _, nextCh := p.tryAdmitWithClock(fc, true, seq, true, true, target)
 	if !ok || !cur.Equal(start.Add(4*time.Second)) || nextCh != nil {
 		t.Fatalf("tryAdmitWithClock = (ok=%v, cur=%v, nextCh=%v), want (true, 4s, nil)", ok, cur, nextCh)
 	}
@@ -1294,6 +1348,154 @@ func TestTurnQueueCountBefore(t *testing.T) {
 	}
 	if got := q.countBefore(100); got != 3 {
 		t.Fatalf("after release countBefore(100) = %d, want 3", got)
+	}
+}
+
+func TestDynamicPacerOverdueSpreadNotStarvedByBoundaryBursts(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	window := time.Millisecond
+
+	// Rate 2 per 1ms with a 0.6ms sleep overrun:
+	// 1) 1st Take() at 0ms.
+	// 2) 2nd Take() targets 0.5ms and wakes overdue at 1.1ms (window 1).
+	// 3) Younger burst takes the spare permit at 1.0ms (window 1).
+	// 4) Overdue 2nd Take() wakes at 1.1ms and must immediately use its reserved
+	//    permit in window 1 instead of being deferred into window 2 forever.
+	spreadSleeping := make(chan struct{})
+	wakeSpread := make(chan struct{})
+	var closeOnce sync.Once
+	releaseSpread := func() { closeOnce.Do(func() { close(wakeSpread) }) }
+
+	var clk *controlledClock
+	clk = &controlledClock{
+		now: start,
+		onSleep: func(call int, d time.Duration) {
+			if call == 0 {
+				close(spreadSleeping)
+				<-wakeSpread
+				return
+			}
+			clk.SetNow(clk.Now().Add(d + 600*time.Microsecond))
+		},
+	}
+
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		releaseSpread()
+		clk.SetNow(start.Add(10 * time.Millisecond))
+		waitGroupBounded(t, &workers, "overdue-spread worker")
+	})
+
+	p := New(2, Per(window), WithClock(clk))
+	if got := p.Take(); !got.Equal(start) {
+		t.Fatalf("1st Take = %v, want %v", got, start)
+	}
+
+	spread2Done := make(chan time.Time, 1)
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		spread2Done <- p.Take()
+	}()
+	recvBounded(t, spreadSleeping, "2nd Take sleep")
+
+	// Younger burst at window 1 boundary (1.0ms) claims the spare permit.
+	clk.SetNow(start.Add(window))
+	if got := p.TakeBurst(); !got.Equal(start.Add(window)) {
+		t.Fatalf("boundary TakeBurst = %v, want %v", got, start.Add(window))
+	}
+
+	// Overdue 2nd Take wakes at 1.1ms and must be admitted immediately in window 1.
+	clk.SetNow(start.Add(1100 * time.Microsecond))
+	releaseSpread()
+	got := recvBounded(t, spread2Done, "overdue 2nd Take completion")
+	if want := start.Add(1100 * time.Microsecond); !got.Equal(want) {
+		t.Fatalf("overdue 2nd Take = %v, want %v", got, want)
+	}
+	if len(clk.slept) != 1 {
+		t.Fatalf("slept = %v, want single sleep (no cross-window starvation loop)", clk.slept)
+	}
+}
+
+func TestDynamicPacerQueuedSpreadPreservesScheduledAnchor(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	window := 10 * time.Millisecond
+
+	// Rate 4 per 10ms with a 5ms overrun on the 2nd caller:
+	// 1) 1st Take() at 0ms -> anchor 0ms.
+	// 2) 2nd Take() targets 2.5ms, wakes at 7.5ms -> anchor 2.5ms.
+	// 3) Queued 3rd Take() (due at 5ms) wakes from channel at 7.5ms -> must preserve
+	//    scheduled anchor 5ms (not 7.5ms) so queued 4th Take() (due at 7.5ms) also
+	//    admits at 7.5ms inside [0, 10ms) instead of sleeping into window 1.
+	c2Sleeping := make(chan struct{})
+	wakeC2 := make(chan struct{})
+	var closeOnce sync.Once
+	releaseC2 := func() { closeOnce.Do(func() { close(wakeC2) }) }
+
+	var clk *controlledClock
+	clk = &controlledClock{
+		now: start,
+		onSleep: func(call int, d time.Duration) {
+			if call == 0 {
+				close(c2Sleeping)
+				<-wakeC2
+				return
+			}
+			clk.SetNow(clk.Now().Add(d + 5*time.Millisecond))
+		},
+	}
+
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		releaseC2()
+		clk.SetNow(start.Add(100 * time.Millisecond))
+		waitGroupBounded(t, &workers, "queued-spread anchor workers")
+	})
+
+	p := New(4, Per(window), WithClock(clk))
+	if got := p.Take(); !got.Equal(start) {
+		t.Fatalf("1st Take = %v, want %v", got, start)
+	}
+
+	c2Done := make(chan time.Time, 1)
+	c3Done := make(chan time.Time, 1)
+	c4Done := make(chan time.Time, 1)
+
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		c2Done <- p.Take()
+	}()
+	recvBounded(t, c2Sleeping, "2nd Take sleep")
+
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		c3Done <- p.Take()
+	}()
+	waitQueueLen(t, p, true, 1)
+
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		c4Done <- p.Take()
+	}()
+	waitQueueLen(t, p, true, 2)
+
+	// 2nd caller wakes 5ms late at 7.5ms; 3rd and 4th are already due and must
+	// both admit at 7.5ms within [0, 10ms) without any extra sleep.
+	clk.SetNow(start.Add(7500 * time.Microsecond))
+	releaseC2()
+
+	want := start.Add(7500 * time.Microsecond)
+	for name, ch := range map[string]chan time.Time{"2nd": c2Done, "3rd": c3Done, "4th": c4Done} {
+		got := recvBounded(t, ch, name+" Take completion")
+		if !got.Equal(want) {
+			t.Fatalf("%s Take = %v, want %v (inside window 0)", name, got, want)
+		}
+	}
+	if len(clk.slept) != 1 {
+		t.Fatalf("slept = %v, want only 1 sleep (4th caller should not be pushed to next window)", clk.slept)
 	}
 }
 

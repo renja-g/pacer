@@ -246,6 +246,7 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 	if admitted {
 		return now
 	}
+	backlogged := waitCh != nil
 	if waitCh != nil {
 		<-waitCh
 	}
@@ -256,10 +257,11 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 		}
 	}()
 
-	var waited bool
+	var timerWaited bool
 	var waitedTarget time.Time
 	if waitCh == nil {
-		waited = true
+		backlogged = true
+		timerWaited = true
 		waitedTarget = target
 		if remaining := target.Sub(now); remaining > 0 {
 			clock.Sleep(remaining)
@@ -267,7 +269,7 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 	}
 
 	for {
-		ok, cur, nextTarget, nextCh := s.tryAdmitWithClock(clock, spread, seq, waited, waitedTarget)
+		ok, cur, nextTarget, nextCh := s.tryAdmitWithClock(clock, spread, seq, backlogged, timerWaited, waitedTarget)
 		if ok {
 			holdingTurn = false
 			if nextCh != nil {
@@ -275,7 +277,8 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 			}
 			return cur
 		}
-		waited = true
+		backlogged = true
+		timerWaited = true
 		waitedTarget = nextTarget
 		if remaining := nextTarget.Sub(cur); remaining > 0 {
 			clock.Sleep(remaining)
@@ -298,7 +301,7 @@ func (s *DynamicPacer) acquireOrAdmit(clock Clock, spread bool) (admitted bool, 
 	now = clock.Now()
 	s.nextSeq++
 	seq = s.nextSeq
-	if ok, nextTarget := s.tryAdmitLocked(now, spread, false, time.Time{}, other.countBefore(seq)); ok {
+	if ok, nextTarget := s.tryAdmitLocked(now, spread, false, false, time.Time{}, other.countBefore(seq)); ok {
 		return true, now, time.Time{}, 0, nil
 	} else {
 		own.acquire(seq)
@@ -306,13 +309,13 @@ func (s *DynamicPacer) acquireOrAdmit(clock Clock, spread bool) (admitted bool, 
 	}
 }
 
-func (s *DynamicPacer) tryAdmitWithClock(clock Clock, spread bool, seq uint64, waited bool, waitedTarget time.Time) (ok bool, now, target time.Time, nextCh chan struct{}) {
+func (s *DynamicPacer) tryAdmitWithClock(clock Clock, spread bool, seq uint64, backlogged, timerWaited bool, waitedTarget time.Time) (ok bool, now, target time.Time, nextCh chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	own, other := s.queuesFor(spread)
 	now = clock.Now()
-	ok, target = s.tryAdmitLocked(now, spread, waited, waitedTarget, other.countBefore(seq))
+	ok, target = s.tryAdmitLocked(now, spread, backlogged, timerWaited, waitedTarget, other.countBefore(seq))
 	if ok {
 		// Release the turn under the same lock that committed admission so no
 		// concurrent caller can double-count this request as both admitted and reserved.
@@ -365,10 +368,10 @@ func (s *DynamicPacer) advanceWindowLocked(now time.Time) {
 	s.slackRemaining = s.slack
 }
 
-func (s *DynamicPacer) admitLocked(now time.Time, spread, waited bool, waitedTarget time.Time) {
+func (s *DynamicPacer) admitLocked(now time.Time, spread, backlogged bool, anchorTarget time.Time) {
 	anchor := now
-	if spread && waited && !waitedTarget.Before(s.windowStart) && !waitedTarget.After(now) {
-		anchor = waitedTarget
+	if spread && backlogged && !anchorTarget.Before(s.windowStart) && !anchorTarget.After(now) {
+		anchor = anchorTarget
 	}
 	s.requestsDone++
 	if !s.hasLastRequest || anchor.After(s.lastRequestAt) {
@@ -377,7 +380,7 @@ func (s *DynamicPacer) admitLocked(now time.Time, spread, waited bool, waitedTar
 	s.hasLastRequest = true
 }
 
-func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, waited bool, waitedTarget time.Time, reservedForOther int) (admitted bool, target time.Time) {
+func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, backlogged, timerWaited bool, waitedTarget time.Time, reservedForOther int) (admitted bool, target time.Time) {
 	// 1. Shift window if current time has passed the active window boundary.
 	s.advanceWindowLocked(now)
 
@@ -396,11 +399,19 @@ func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, waited bool, waited
 		if beforeWindow {
 			return false, effectiveNow
 		}
-		s.admitLocked(now, false, waited, waitedTarget)
+		s.admitLocked(now, false, backlogged, waitedTarget)
 		return true, now
 	}
 
-	// 2. Dynamic spacing within the current window.
+	// 2. If a sleeping spread caller already overran its target's window into a
+	// later window with an available permit, admit it immediately so younger
+	// bursts at window boundaries cannot starve it across windows.
+	if !beforeWindow && timerWaited && waitedTarget.Before(s.windowStart) {
+		s.admitLocked(now, false, false, time.Time{})
+		return true, now
+	}
+
+	// 3. Dynamic spacing within the current window.
 	// Divide remaining time by (available + 1) so the final request leaves
 	// one full spacing interval before windowEnd.
 	targetTime := effectiveNow
@@ -432,7 +443,7 @@ func (s *DynamicPacer) tryAdmitLocked(now time.Time, spread, waited bool, waited
 	}
 
 	if !targetTime.After(now) {
-		s.admitLocked(now, true, waited, anchorTarget)
+		s.admitLocked(now, true, backlogged, anchorTarget)
 		return true, now
 	}
 	if s.slackRemaining > 0 {
