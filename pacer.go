@@ -81,6 +81,7 @@ type DynamicPacer struct {
 	windowSizeNanos int64
 	maxRequests     int
 
+	startTime        time.Time
 	windowStartNanos int64
 	windowEndNanos   int64
 	requestsDone     int
@@ -120,8 +121,9 @@ func New(rate int, opts ...Option) *DynamicPacer {
 		windowSize:       cfg.per,
 		windowSizeNanos:  windowSizeNanos,
 		maxRequests:      rate,
-		windowStartNanos: now.UnixNano(),
-		windowEndNanos:   now.UnixNano() + windowSizeNanos,
+		startTime:        now,
+		windowStartNanos: 0,
+		windowEndNanos:   windowSizeNanos,
 		slack:            cfg.slack,
 		slackRemaining:   cfg.slack,
 		clock:            cfg.clock,
@@ -149,7 +151,7 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 	// 1. Get the current time outside the lock.
 	clock := s.activeClock()
 	now := clock.Now()
-	nowNanos := now.UnixNano()
+	nowNanos := now.Sub(s.startTime).Nanoseconds()
 
 	// 2. Pass now into the math function.
 	delay := s.reserve(nowNanos, spread)
@@ -203,13 +205,22 @@ func (s *DynamicPacer) reserve(nowNanos int64, spread bool) time.Duration {
 
 	if !spread {
 		s.requestsDone++
-		s.lastRequestNanos = effectiveNowNanos
+		if !s.hasLastRequest || effectiveNowNanos > s.lastRequestNanos {
+			s.lastRequestNanos = effectiveNowNanos
+		}
 		s.hasLastRequest = true
 		return time.Duration(waitBeforeWindow)
 	}
 
 	// 3. Dynamic spacing
-	timeLeft := s.windowEndNanos - effectiveNowNanos
+	baseNanos := effectiveNowNanos
+	if s.hasLastRequest && s.lastRequestNanos > baseNanos {
+		baseNanos = s.lastRequestNanos
+	}
+	timeLeft := s.windowEndNanos - baseNanos
+	if timeLeft < 0 {
+		timeLeft = 0
+	}
 	interval := timeLeft / int64(requestsLeft)
 
 	var delay int64
@@ -232,7 +243,9 @@ func (s *DynamicPacer) reserve(nowNanos int64, spread bool) time.Duration {
 	}
 
 	s.requestsDone++
-	s.lastRequestNanos = targetTimeNanos
+	if !s.hasLastRequest || targetTimeNanos > s.lastRequestNanos {
+		s.lastRequestNanos = targetTimeNanos
+	}
 	s.hasLastRequest = true
 
 	return time.Duration(waitBeforeWindow + delay)

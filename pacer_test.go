@@ -1,6 +1,8 @@
 package pacer
 
 import (
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -105,14 +107,20 @@ func TestNewOptions(t *testing.T) {
 				if _, ok := pacer.clock.(realClock); !ok {
 					t.Fatalf("clock = %T, want realClock", pacer.clock)
 				}
+				if !strings.Contains(pacer.startTime.String(), "m=") {
+					t.Fatalf("startTime = %q, want monotonic clock reading", pacer.startTime.String())
+				}
 				return
 			}
 
 			if pacer.clock != fc {
 				t.Fatalf("clock = %v, want %v", pacer.clock, fc)
 			}
-			if pacer.windowStartNanos != baseTime.UnixNano() {
-				t.Fatalf("windowStart = %v, want %v", time.Unix(0, pacer.windowStartNanos), baseTime)
+			if !pacer.startTime.Equal(baseTime) {
+				t.Fatalf("startTime = %v, want %v", pacer.startTime, baseTime)
+			}
+			if pacer.windowStartNanos != 0 {
+				t.Fatalf("windowStartNanos = %d, want 0", pacer.windowStartNanos)
 			}
 		})
 	}
@@ -364,6 +372,153 @@ func TestDynamicPacerReserveFutureWindowStart(t *testing.T) {
 				t.Fatalf("windowStart = %v, want %v", windowStart, tc.wantWindowStart)
 			}
 		})
+	}
+}
+
+func TestDynamicPacerReserveConcurrentSameTimestamp(t *testing.T) {
+	type testCase struct {
+		name       string
+		rate       int
+		window     time.Duration
+		calls      int
+		wantDelays []time.Duration
+	}
+
+	cases := []testCase{
+		{
+			name:   "single-window-even-spacing",
+			rate:   5,
+			window: 10 * time.Second,
+			calls:  5,
+			wantDelays: []time.Duration{
+				0,
+				2500 * time.Millisecond,
+				5000 * time.Millisecond,
+				7500 * time.Millisecond,
+				10000 * time.Millisecond,
+			},
+		},
+		{
+			name:   "multi-window-no-overshoot",
+			rate:   3,
+			window: 10 * time.Second,
+			calls:  6,
+			wantDelays: []time.Duration{
+				0,
+				5 * time.Second,
+				10 * time.Second,
+				10 * time.Second,
+				15 * time.Second,
+				20 * time.Second,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := New(tc.rate, Per(tc.window), WithClock(&fakeClock{now: time.Unix(0, 0)}))
+			for i := 0; i < tc.calls; i++ {
+				got := p.reserve(0, true)
+				if got != tc.wantDelays[i] {
+					t.Fatalf("call %d delay = %v, want %v", i, got, tc.wantDelays[i])
+				}
+			}
+		})
+	}
+}
+
+type fixedClock struct {
+	now time.Time
+}
+
+func (f fixedClock) Now() time.Time {
+	return f.now
+}
+
+func (f fixedClock) Sleep(time.Duration) {}
+
+func TestDynamicPacerConcurrentTakeRespectsWindows(t *testing.T) {
+	const (
+		rate   = 10
+		window = 10 * time.Second
+		total  = 20
+	)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	p := New(rate, Per(window), WithClock(fixedClock{now: start}))
+
+	results := make([]time.Duration, total)
+	var wg sync.WaitGroup
+	wg.Add(total)
+	for i := 0; i < total; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			execAt := p.Take()
+			results[idx] = execAt.Sub(start)
+		}(i)
+	}
+	wg.Wait()
+
+	sort.Slice(results, func(i, j int) bool { return results[i] < results[j] })
+
+	for i := 0; i < rate; i++ {
+		if results[i] < 0 || results[i] > window {
+			t.Fatalf("window 1 request %d scheduled at %v, want within [0, %v]", i, results[i], window)
+		}
+	}
+	for i := rate; i < total; i++ {
+		if results[i] < window || results[i] > 2*window {
+			t.Fatalf("window 2 request %d scheduled at %v, want within [%v, %v]", i, results[i], window, 2*window)
+		}
+	}
+}
+
+func TestDynamicPacerReserveBurstDoesNotRewindLastRequest(t *testing.T) {
+	window := 10 * time.Second
+	p := New(4, Per(window), WithClock(&fakeClock{now: time.Unix(0, 0)}))
+
+	if d := p.reserve(0, true); d != 0 {
+		t.Fatalf("call 0 delay = %v, want 0", d)
+	}
+
+	wantSecond := window / 3
+	if d := p.reserve(0, true); d != wantSecond {
+		t.Fatalf("call 1 delay = %v, want %v", d, wantSecond)
+	}
+
+	// TakeBurst at t=1s must not overwrite the future scheduled lastRequestNanos.
+	if d := p.reserve(int64(time.Second), false); d != 0 {
+		t.Fatalf("burst call delay = %v, want 0", d)
+	}
+	if p.lastRequestNanos != wantSecond.Nanoseconds() {
+		t.Fatalf("lastRequestNanos = %v, want %v", time.Duration(p.lastRequestNanos), wantSecond)
+	}
+
+	// Final spread request at t=1s should land at windowEnd (10s -> delay 9s).
+	if d := p.reserve(int64(time.Second), true); d != 9*time.Second {
+		t.Fatalf("final call delay = %v, want 9s", d)
+	}
+}
+
+func TestDynamicPacerRelativeStartTime(t *testing.T) {
+	// Year 2500 is outside time.Time.UnixNano()'s representable range (1678-2262),
+	// verifying that elapsed time is computed via Time.Sub rather than UnixNano.
+	start := time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC)
+	fc := &fakeClock{now: start}
+	p := New(2, Per(10*time.Second), WithClock(fc))
+
+	t1 := p.Take()
+	if !t1.Equal(start) {
+		t.Fatalf("first Take = %v, want %v", t1, start)
+	}
+
+	fc.now = start.Add(1 * time.Second)
+	t2 := p.Take()
+	wantT2 := start.Add(9 * time.Second)
+	if !t2.Equal(wantT2) {
+		t.Fatalf("second Take = %v, want %v", t2, wantT2)
+	}
+	if len(fc.slept) != 1 || fc.slept[0] != 8*time.Second {
+		t.Fatalf("slept = %v, want [8s]", fc.slept)
 	}
 }
 
