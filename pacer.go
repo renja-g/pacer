@@ -17,6 +17,7 @@ package pacer
 import (
 	"math"
 	"math/bits"
+	"sort"
 	"sync"
 	"time"
 )
@@ -97,16 +98,18 @@ func (q *turnQueue) countBefore(seq uint64) int {
 	}
 	n := 0
 	if q.headSeq < seq {
-		n++
+		n = 1
 	}
-	for i := q.head; i < len(q.entries); i++ {
-		if q.entries[i].seq < seq {
-			n++
-		} else {
-			break
-		}
+	tail := q.entries[q.head:]
+	if len(tail) == 0 {
+		return n
 	}
-	return n
+	if tail[len(tail)-1].seq < seq {
+		return n + len(tail)
+	}
+	return n + sort.Search(len(tail), func(i int) bool {
+		return tail[i].seq >= seq
+	})
 }
 
 func (q *turnQueue) acquire(seq uint64) chan struct{} {
@@ -246,7 +249,12 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 	if waitCh != nil {
 		<-waitCh
 	}
-	defer s.releaseTurn(spread)
+	holdingTurn := true
+	defer func() {
+		if holdingTurn {
+			s.releaseTurn(spread)
+		}
+	}()
 
 	var waited bool
 	var waitedTarget time.Time
@@ -259,8 +267,12 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 	}
 
 	for {
-		ok, cur, nextTarget := s.tryAdmitWithClock(clock, spread, seq, waited, waitedTarget)
+		ok, cur, nextTarget, nextCh := s.tryAdmitWithClock(clock, spread, seq, waited, waitedTarget)
 		if ok {
+			holdingTurn = false
+			if nextCh != nil {
+				close(nextCh)
+			}
 			return cur
 		}
 		waited = true
@@ -294,14 +306,19 @@ func (s *DynamicPacer) acquireOrAdmit(clock Clock, spread bool) (admitted bool, 
 	}
 }
 
-func (s *DynamicPacer) tryAdmitWithClock(clock Clock, spread bool, seq uint64, waited bool, waitedTarget time.Time) (bool, time.Time, time.Time) {
+func (s *DynamicPacer) tryAdmitWithClock(clock Clock, spread bool, seq uint64, waited bool, waitedTarget time.Time) (ok bool, now, target time.Time, nextCh chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	_, other := s.queuesFor(spread)
-	now := clock.Now()
-	ok, target := s.tryAdmitLocked(now, spread, waited, waitedTarget, other.countBefore(seq))
-	return ok, now, target
+	own, other := s.queuesFor(spread)
+	now = clock.Now()
+	ok, target = s.tryAdmitLocked(now, spread, waited, waitedTarget, other.countBefore(seq))
+	if ok {
+		// Release the turn under the same lock that committed admission so no
+		// concurrent caller can double-count this request as both admitted and reserved.
+		nextCh = own.release()
+	}
+	return ok, now, target, nextCh
 }
 
 func (s *DynamicPacer) releaseTurn(spread bool) {

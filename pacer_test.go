@@ -645,6 +645,13 @@ func TestDynamicPacerTwoLateBurstWaitersNoInfiniteRetry(t *testing.T) {
 	bSleeping := make(chan struct{})
 	wakeA := make(chan struct{})
 	wakeB := make(chan struct{})
+	var closeAOnce, closeBOnce sync.Once
+	releaseA := func() { closeAOnce.Do(func() { close(wakeA) }) }
+	releaseB := func() { closeBOnce.Do(func() { close(wakeB) }) }
+	t.Cleanup(func() {
+		releaseA()
+		releaseB()
+	})
 
 	var clk *controlledClock
 	clk = &controlledClock{
@@ -680,7 +687,7 @@ func TestDynamicPacerTwoLateBurstWaitersNoInfiniteRetry(t *testing.T) {
 
 	// Wake A one window late at t=22s (window 2).
 	clk.SetNow(start.Add(22 * time.Second))
-	close(wakeA)
+	releaseA()
 	aExec := recvBounded(t, aDone, "caller A completion")
 	if want := start.Add(22 * time.Second); !aExec.Equal(want) {
 		t.Fatalf("caller A executed at %v, want %v", aExec, want)
@@ -689,7 +696,7 @@ func TestDynamicPacerTwoLateBurstWaitersNoInfiniteRetry(t *testing.T) {
 	// B should now take the baton at t=22s and sleep 8s for window 3.
 	recvBounded(t, bSleeping, "caller B sleep")
 	clk.SetNow(start.Add(42 * time.Second))
-	close(wakeB)
+	releaseB()
 	bExec := recvBounded(t, bDone, "caller B completion")
 	if want := start.Add(42 * time.Second); !bExec.Equal(want) {
 		t.Fatalf("caller B executed at %v, want %v", bExec, want)
@@ -708,6 +715,9 @@ func TestDynamicPacerBurstWaitersPreserveQueueOrderSameWindow(t *testing.T) {
 	// Both are eligible in window 1 [10s, 20s), and A must be admitted before B.
 	aSleeping := make(chan struct{})
 	wakeA := make(chan struct{})
+	var closeAOnce sync.Once
+	releaseA := func() { closeAOnce.Do(func() { close(wakeA) }) }
+	t.Cleanup(releaseA)
 
 	var clk *controlledClock
 	clk = &controlledClock{
@@ -749,7 +759,7 @@ func TestDynamicPacerBurstWaitersPreserveQueueOrderSameWindow(t *testing.T) {
 	clk.now = start.Add(window)
 	clk.onNow = func(cur time.Time) time.Time { return cur.Add(time.Nanosecond) }
 	clk.mu.Unlock()
-	close(wakeA)
+	releaseA()
 
 	aExec := recvBounded(t, aDone, "caller A completion")
 	bExec := recvBounded(t, bDone, "caller B completion")
@@ -771,6 +781,9 @@ func TestDynamicPacerQueuedSpreadUsesSlack(t *testing.T) {
 	// instead of sleeping until t=15s.
 	aSleeping := make(chan struct{})
 	wakeA := make(chan struct{})
+	var closeAOnce sync.Once
+	releaseA := func() { closeAOnce.Do(func() { close(wakeA) }) }
+	t.Cleanup(releaseA)
 
 	var clk *controlledClock
 	clk = &controlledClock{
@@ -800,7 +813,7 @@ func TestDynamicPacerQueuedSpreadUsesSlack(t *testing.T) {
 	waitQueueLen(t, p, true, 1)
 
 	clk.SetNow(start.Add(window))
-	close(wakeA)
+	releaseA()
 
 	aExec := recvBounded(t, aDone, "spread caller A completion")
 	bExec := recvBounded(t, bDone, "spread caller B completion")
@@ -1204,6 +1217,83 @@ func TestDynamicPacerBackwardClockStepUsesSlackAtWindowStart(t *testing.T) {
 	}
 	if len(fc.slept) != 1 || fc.slept[0] != time.Second {
 		t.Fatalf("slept = %v, want [1s]", fc.slept)
+	}
+}
+
+func TestDynamicPacerAdmissionReleasesReservationAtomically(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	window := 10 * time.Second
+	fc := &fakeClock{now: start}
+	p := New(3, Per(window), WithClock(fc))
+
+	// Admit 1st request at t=0.
+	if got := p.Take(); !got.Equal(start) {
+		t.Fatalf("1st Take = %v, want %v", got, start)
+	}
+
+	// Put 2nd spread caller as the active spreadQ head sleeping toward 3.333s.
+	admitted, _, target, seq, waitCh := p.acquireOrAdmit(fc, true)
+	if admitted || waitCh != nil {
+		t.Fatalf("expected active spread head, got admitted=%v waitCh=%v", admitted, waitCh)
+	}
+
+	// Advance clock to t=4s and commit the spread admission. Its turn reservation
+	// must be released under the same lock that increments requestsDone to 2, so
+	// an immediately-interleaved TakeBurst() sees 1 free permit instead of sleeping to 10s.
+	fc.now = start.Add(4 * time.Second)
+	ok, cur, _, nextCh := p.tryAdmitWithClock(fc, true, seq, true, target)
+	if !ok || !cur.Equal(start.Add(4*time.Second)) || nextCh != nil {
+		t.Fatalf("tryAdmitWithClock = (ok=%v, cur=%v, nextCh=%v), want (true, 4s, nil)", ok, cur, nextCh)
+	}
+
+	got := p.TakeBurst()
+	if !got.Equal(start.Add(4 * time.Second)) {
+		t.Fatalf("interleaved TakeBurst = %v, want %v", got, start.Add(4*time.Second))
+	}
+	if len(fc.slept) != 0 {
+		t.Fatalf("slept = %v, want no sleep for free 3rd permit", fc.slept)
+	}
+}
+
+func TestTurnQueueCountBefore(t *testing.T) {
+	var q turnQueue
+	if got := q.countBefore(10); got != 0 {
+		t.Fatalf("empty countBefore = %d, want 0", got)
+	}
+
+	_ = q.acquire(10)
+	_ = q.acquire(20)
+	_ = q.acquire(30)
+	_ = q.acquire(40)
+
+	cases := []struct {
+		seq  uint64
+		want int
+	}{
+		{seq: 5, want: 0},
+		{seq: 10, want: 0},
+		{seq: 15, want: 1},
+		{seq: 20, want: 1},
+		{seq: 25, want: 2},
+		{seq: 30, want: 2},
+		{seq: 40, want: 3},
+		{seq: 41, want: 4},
+		{seq: 100, want: 4},
+	}
+
+	for _, tc := range cases {
+		if got := q.countBefore(tc.seq); got != tc.want {
+			t.Fatalf("countBefore(%d) = %d, want %d", tc.seq, got, tc.want)
+		}
+	}
+
+	// After releasing head (10 -> 20), counts should shift down by 1.
+	_ = q.release()
+	if got := q.countBefore(25); got != 1 {
+		t.Fatalf("after release countBefore(25) = %d, want 1", got)
+	}
+	if got := q.countBefore(100); got != 3 {
+		t.Fatalf("after release countBefore(100) = %d, want 3", got)
 	}
 }
 
