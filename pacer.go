@@ -165,6 +165,8 @@ type DynamicPacer struct {
 	windowSize  time.Duration
 	maxRequests int
 
+	useMono        bool
+	monoOrigin     time.Time
 	windowStart    time.Time
 	windowEnd      time.Time
 	requestsDone   int
@@ -207,12 +209,21 @@ func New(rate int, opts ...Option) *DynamicPacer {
 	}
 
 	now := cfg.clock.Now()
-	windowEnd := mustAddWindow(now, cfg.per)
+	_, useMono := cfg.clock.(realClock)
+	windowStart := now
+	if useMono {
+		// Anchor default clock pacing to monotonic elapsed offsets from monoOrigin
+		// so even very long windows (e.g. 200 years) remain immune to wall-clock steps.
+		windowStart = time.Unix(0, 0)
+	}
+	windowEnd := mustAddWindow(windowStart, cfg.per)
 
 	return &DynamicPacer{
 		windowSize:     cfg.per,
 		maxRequests:    rate,
-		windowStart:    now,
+		useMono:        useMono,
+		monoOrigin:     now,
+		windowStart:    windowStart,
 		windowEnd:      windowEnd,
 		slack:          cfg.slack,
 		slackRemaining: cfg.slack,
@@ -252,6 +263,13 @@ func (s *DynamicPacer) queuesFor(spread bool) (own, other *turnQueue) {
 	return &s.burstQ, &s.spreadQ
 }
 
+func (s *DynamicPacer) pacerTime(now time.Time) time.Time {
+	if s.useMono {
+		return time.Unix(0, 0).Add(now.Sub(s.monoOrigin))
+	}
+	return now
+}
+
 func (s *DynamicPacer) take(spread bool) time.Time {
 	clock := s.activeClock()
 
@@ -276,7 +294,7 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 		backlogged = true
 		timerWaited = true
 		waitedTarget = target
-		if remaining := target.Sub(clock.Now()); remaining > 0 {
+		if remaining := target.Sub(s.pacerTime(clock.Now())); remaining > 0 {
 			clock.Sleep(remaining)
 		}
 	}
@@ -293,13 +311,16 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 		backlogged = true
 		timerWaited = true
 		waitedTarget = nextTarget
-		if remaining := nextTarget.Sub(clock.Now()); remaining > 0 {
+		if remaining := nextTarget.Sub(s.pacerTime(clock.Now())); remaining > 0 {
 			clock.Sleep(remaining)
 		}
 	}
 }
 
 func (s *DynamicPacer) acquireOrAdmit(clock Clock, spread bool) (admitted bool, now, target time.Time, seq uint64, waitCh chan struct{}) {
+	now = clock.Now()
+	pNow := s.pacerTime(now)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -311,10 +332,9 @@ func (s *DynamicPacer) acquireOrAdmit(clock Clock, spread bool) (admitted bool, 
 		return false, time.Time{}, time.Time{}, seq, waitCh
 	}
 
-	now = clock.Now()
 	s.nextSeq++
 	seq = s.nextSeq
-	if ok, nextTarget := s.tryAdmitLocked(now, spread, false, false, time.Time{}, other.countBefore(seq)); ok {
+	if ok, nextTarget := s.tryAdmitLocked(pNow, spread, false, false, time.Time{}, other.countBefore(seq)); ok {
 		return true, now, time.Time{}, 0, nil
 	} else {
 		own.acquire(seq)
@@ -323,12 +343,14 @@ func (s *DynamicPacer) acquireOrAdmit(clock Clock, spread bool) (admitted bool, 
 }
 
 func (s *DynamicPacer) tryAdmitWithClock(clock Clock, spread bool, seq uint64, backlogged, timerWaited bool, waitedTarget time.Time) (ok bool, now, target time.Time, nextCh chan struct{}) {
+	now = clock.Now()
+	pNow := s.pacerTime(now)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	own, other := s.queuesFor(spread)
-	now = clock.Now()
-	ok, target = s.tryAdmitLocked(now, spread, backlogged, timerWaited, waitedTarget, other.countBefore(seq))
+	ok, target = s.tryAdmitLocked(pNow, spread, backlogged, timerWaited, waitedTarget, other.countBefore(seq))
 	if ok {
 		// Release the turn under the same lock that committed admission so no
 		// concurrent caller can double-count this request as both admitted and reserved.

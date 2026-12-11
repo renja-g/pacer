@@ -108,8 +108,8 @@ func TestNewOptions(t *testing.T) {
 				if _, ok := pacer.clock.(realClock); !ok {
 					t.Fatalf("clock = %T, want realClock", pacer.clock)
 				}
-				if !strings.Contains(pacer.windowStart.String(), "m=") {
-					t.Fatalf("windowStart = %q, want monotonic clock reading", pacer.windowStart.String())
+				if !pacer.useMono || !strings.Contains(pacer.monoOrigin.String(), "m=") {
+					t.Fatalf("useMono=%v monoOrigin=%q, want monotonic origin", pacer.useMono, pacer.monoOrigin.String())
 				}
 				return
 			}
@@ -1543,60 +1543,186 @@ func TestDynamicPacerTakeSkipsSleepIfDescheduledPastTarget(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	window := 10 * time.Millisecond
 
-	// Rate 2 per 10ms:
-	// 1) New() at 0ms
-	// 2) 1st Take() at 0ms -> admits immediately
-	// 3) 2nd Take() samples 0ms inside lock -> targets 5ms
-	// 4) 2nd Take() is descheduled until 6ms before sleeping -> recomputes remaining (-1ms <= 0),
-	//    skips Sleep entirely, and rechecks/admits at 6ms inside window 0 [0, 10ms).
-	nowCall := 0
-	var clk *controlledClock
-	clk = &controlledClock{
-		now: start,
-		onNow: func(cur time.Time) time.Time {
-			nowCall++
-			if nowCall == 3 {
-				// After 2nd Take() samples 0ms inside acquireOrAdmit, advance to 6ms
-				// before it computes remaining sleep duration.
-				return start.Add(6 * time.Millisecond)
-			}
-			return cur
-		},
-		onSleep: func(call int, d time.Duration) {
-			clk.SetNow(clk.Now().Add(d))
-		},
-	}
+	t.Run("initial-sleep", func(t *testing.T) {
+		// Rate 2 per 10ms:
+		// 1) New() at 0ms
+		// 2) 1st Take() at 0ms -> admits immediately
+		// 3) 2nd Take() samples 0ms inside acquireOrAdmit -> targets 5ms
+		// 4) 2nd Take() is descheduled until 6ms before sleeping -> recomputes remaining (-1ms <= 0),
+		//    skips Sleep entirely, and rechecks/admits at 6ms inside window 0 [0, 10ms).
+		nowCall := 0
+		var clk *controlledClock
+		clk = &controlledClock{
+			now: start,
+			onNow: func(cur time.Time) time.Time {
+				nowCall++
+				if nowCall == 3 {
+					return start.Add(6 * time.Millisecond)
+				}
+				return cur
+			},
+			onSleep: func(call int, d time.Duration) {
+				clk.SetNow(clk.Now().Add(d))
+			},
+		}
 
-	p := New(2, Per(window), WithClock(clk))
-	if got := p.Take(); !got.Equal(start) {
-		t.Fatalf("1st Take = %v, want %v", got, start)
-	}
+		p := New(2, Per(window), WithClock(clk))
+		if got := p.Take(); !got.Equal(start) {
+			t.Fatalf("1st Take = %v, want %v", got, start)
+		}
 
-	got := p.Take()
-	want := start.Add(6 * time.Millisecond)
-	if !got.Equal(want) {
-		t.Fatalf("2nd Take = %v, want %v (inside window 0)", got, want)
-	}
-	if len(clk.slept) != 0 {
-		t.Fatalf("slept = %v, want no sleep after deadline already passed", clk.slept)
-	}
+		got := p.Take()
+		want := start.Add(6 * time.Millisecond)
+		if !got.Equal(want) {
+			t.Fatalf("2nd Take = %v, want %v (inside window 0)", got, want)
+		}
+		if len(clk.slept) != 0 {
+			t.Fatalf("slept = %v, want no sleep after deadline already passed", clk.slept)
+		}
+	})
+
+	t.Run("retry-sleep", func(t *testing.T) {
+		// Rate 2 per 10ms:
+		// 1) 1st Take() at 0ms -> admits immediately.
+		// 2) 2nd Take() targets 5ms; first Sleep wakes early at 4ms.
+		// 3) Retry admission check reads 4ms -> still targets 5ms (would sleep 1ms).
+		// 4) Before retry sleep computes remaining, clock advances to 9.5ms -> skips
+		//    the stale 1ms sleep (which would land at 10.5ms in window 1) and admits at 9.5ms.
+		nowCall := 0
+		var clk *controlledClock
+		clk = &controlledClock{
+			now: start,
+			onNow: func(cur time.Time) time.Time {
+				nowCall++
+				// Call sequence:
+				// 1: New() -> 0ms
+				// 2: 1st Take() -> 0ms
+				// 3: 2nd Take() acquireOrAdmit -> 0ms
+				// 4: 2nd Take() initial sleep check -> 0ms -> Sleep(5ms) wakes early at 4ms
+				// 5: 2nd Take() retry tryAdmitWithClock -> returns 4ms, advances to 9.5ms for next read
+				// 6: 2nd Take() retry sleep check -> 9.5ms (skips sleep)
+				// 7: 2nd Take() retry tryAdmitWithClock -> 9.5ms (admits)
+				if nowCall == 5 {
+					return start.Add(9500 * time.Microsecond)
+				}
+				return cur
+			},
+			onSleep: func(call int, d time.Duration) {
+				if call == 0 {
+					clk.SetNow(start.Add(4 * time.Millisecond))
+					return
+				}
+				clk.SetNow(clk.Now().Add(d))
+			},
+		}
+
+		p := New(2, Per(window), WithClock(clk))
+		if got := p.Take(); !got.Equal(start) {
+			t.Fatalf("1st Take = %v, want %v", got, start)
+		}
+
+		got := p.Take()
+		want := start.Add(9500 * time.Microsecond)
+		if !got.Equal(want) {
+			t.Fatalf("2nd Take = %v, want %v (inside window 0)", got, want)
+		}
+		if len(clk.slept) != 1 || clk.slept[0] != 5*time.Millisecond {
+			t.Fatalf("slept = %v, want only initial [5ms] sleep", clk.slept)
+		}
+	})
 }
 
 func TestTurnQueueReleasesOversizedBackingArray(t *testing.T) {
+	const total = 1000
 	var q turnQueue
-	for i := uint64(1); i <= 1000; i++ {
-		_ = q.acquire(i)
+	wantChs := make([]chan struct{}, 0, total-1)
+
+	if ch := q.acquire(1); ch != nil {
+		t.Fatalf("first acquire returned non-nil channel")
+	}
+	for i := uint64(2); i <= total; i++ {
+		ch := q.acquire(i)
+		if ch == nil {
+			t.Fatalf("acquire(%d) returned nil channel", i)
+		}
+		wantChs = append(wantChs, ch)
 	}
 	if cap(q.entries) <= maxRetainedQueueCap {
 		t.Fatalf("expected backing array capacity > %d after surge, got %d", maxRetainedQueueCap, cap(q.entries))
 	}
 
-	// Drain completely; oversized backing array must be released.
-	for q.busy {
-		_ = q.release()
+	// Drain with a bounded loop and verify strict FIFO channel handoff through compaction.
+	for i, want := range wantChs {
+		got := q.release()
+		if got != want {
+			t.Fatalf("release #%d returned wrong channel (FIFO corrupted at index %d)", i+1, i)
+		}
+	}
+	if got := q.release(); got != nil {
+		t.Fatalf("final release returned non-nil channel")
+	}
+	if q.busy {
+		t.Fatalf("queue still busy after %d releases", total)
 	}
 	if cap(q.entries) > maxRetainedQueueCap {
 		t.Fatalf("cap(entries) after drain = %d, want <= %d", cap(q.entries), maxRetainedQueueCap)
+	}
+}
+
+type barrierClock struct {
+	now     time.Time
+	calls   atomic.Int32
+	arrived chan struct{}
+	release chan struct{}
+}
+
+func (c *barrierClock) Now() time.Time {
+	n := c.calls.Add(1)
+	if n == 2 {
+		close(c.arrived)
+		<-c.release
+	} else if n == 3 {
+		<-c.arrived
+		close(c.release)
+	}
+	return c.now
+}
+
+func (c *barrierClock) Sleep(time.Duration) {}
+
+func TestDynamicPacerBarrierClockDoesNotDeadlock(t *testing.T) {
+	clk := &barrierClock{
+		now:     time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		arrived: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	p := New(2, Per(10*time.Second), WithClock(clk))
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			defer wg.Done()
+			_ = p.TakeBurst()
+		}()
+	}
+	waitGroupBoundedFatal(t, &wg, "barrier clock concurrent TakeBurst")
+}
+
+func TestDynamicPacerLongWindowUsesMonotonicOrigin(t *testing.T) {
+	// 200-year window started today exceeds Go's 33-bit monotonic wall-time ceiling (year 2157).
+	// Default realClock pacing must still use monotonic elapsed offsets from monoOrigin.
+	longWindow := 200 * 365 * 24 * time.Hour
+	p := New(2, Per(longWindow))
+
+	if !p.useMono {
+		t.Fatalf("expected useMono=true for default realClock")
+	}
+	if !strings.Contains(p.monoOrigin.String(), "m=") {
+		t.Fatalf("monoOrigin = %q, want monotonic clock reading", p.monoOrigin.String())
+	}
+	if got := p.windowEnd.Sub(p.windowStart); got != longWindow {
+		t.Fatalf("window duration = %v, want %v", got, longWindow)
 	}
 }
 
