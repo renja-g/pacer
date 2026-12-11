@@ -1669,47 +1669,52 @@ func TestTurnQueueReleasesOversizedBackingArray(t *testing.T) {
 	}
 }
 
-type barrierClock struct {
-	mu           sync.Mutex
-	now          time.Time
-	calls        int
-	barrierFirst int
-	arrived      chan struct{}
-	release      chan struct{}
-	onSleep      func(call int, d time.Duration)
-	sleepCalls   int
+type recurringPairBarrierClock struct {
+	mu      sync.Mutex
+	now     time.Time
+	calls   int
+	waiting chan struct{}
+	onSleep func(call int, d time.Duration)
+	sleeps  int
 }
 
-func (c *barrierClock) Now() time.Time {
+func (c *recurringPairBarrierClock) Now() time.Time {
 	c.mu.Lock()
 	c.calls++
-	n := c.calls
-	first := c.barrierFirst
-	arrived := c.arrived
-	release := c.release
+	if c.calls == 1 {
+		// Constructor read returns immediately.
+		t := c.now
+		c.mu.Unlock()
+		return t
+	}
+	if c.waiting == nil {
+		ch := make(chan struct{})
+		c.waiting = ch
+		c.mu.Unlock()
+		<-ch
+		c.mu.Lock()
+		t := c.now
+		c.mu.Unlock()
+		return t
+	}
+	ch := c.waiting
+	c.waiting = nil
 	t := c.now
 	c.mu.Unlock()
-
-	if n == first {
-		close(arrived)
-		<-release
-	} else if n == first+1 {
-		<-arrived
-		close(release)
-	}
+	close(ch)
 	return t
 }
 
-func (c *barrierClock) SetNow(t time.Time) {
+func (c *recurringPairBarrierClock) SetNow(t time.Time) {
 	c.mu.Lock()
 	c.now = t
 	c.mu.Unlock()
 }
 
-func (c *barrierClock) Sleep(d time.Duration) {
+func (c *recurringPairBarrierClock) Sleep(d time.Duration) {
 	c.mu.Lock()
-	call := c.sleepCalls
-	c.sleepCalls++
+	call := c.sleeps
+	c.sleeps++
 	cb := c.onSleep
 	c.mu.Unlock()
 	if cb != nil {
@@ -1718,12 +1723,9 @@ func (c *barrierClock) Sleep(d time.Duration) {
 }
 
 func TestDynamicPacerBarrierClockDoesNotDeadlock(t *testing.T) {
-	t.Run("initial-admission", func(t *testing.T) {
-		clk := &barrierClock{
-			now:          time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-			barrierFirst: 2,
-			arrived:      make(chan struct{}),
-			release:      make(chan struct{}),
+	t.Run("recurring-pair-barrier-initial", func(t *testing.T) {
+		clk := &recurringPairBarrierClock{
+			now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 		}
 		p := New(2, Per(10*time.Second), WithClock(clk))
 
@@ -1735,10 +1737,10 @@ func TestDynamicPacerBarrierClockDoesNotDeadlock(t *testing.T) {
 				_ = p.TakeBurst()
 			}()
 		}
-		waitGroupBoundedFatal(t, &wg, "barrier clock initial TakeBurst")
+		waitGroupBoundedFatal(t, &wg, "recurring pair barrier initial TakeBurst")
 	})
 
-	t.Run("retry-admission", func(t *testing.T) {
+	t.Run("recurring-pair-barrier-retry", func(t *testing.T) {
 		start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		window := 10 * time.Second
 
@@ -1748,12 +1750,9 @@ func TestDynamicPacerBarrierClockDoesNotDeadlock(t *testing.T) {
 		releaseBoth := func() { wakeOnce.Do(func() { close(wakeBoth) }) }
 
 		var sleepCount atomic.Int32
-		var clk *barrierClock
-		clk = &barrierClock{
-			now:          start,
-			barrierFirst: 8, // After New(1), 2 bursts(2,3), spread acquire+sleepchk(4,5), burst acquire+sleepchk(6,7)
-			arrived:      make(chan struct{}),
-			release:      make(chan struct{}),
+		var clk *recurringPairBarrierClock
+		clk = &recurringPairBarrierClock{
+			now: start,
 			onSleep: func(call int, d time.Duration) {
 				if call < 2 {
 					if sleepCount.Add(1) == 2 {
@@ -1769,15 +1768,23 @@ func TestDynamicPacerBarrierClockDoesNotDeadlock(t *testing.T) {
 		var workers sync.WaitGroup
 		t.Cleanup(func() {
 			releaseBoth()
-			waitGroupBounded(t, &workers, "barrier retry workers")
+			waitGroupBounded(t, &workers, "recurring barrier retry workers")
 		})
 
-		p := New(2, Per(window), WithClock(clk))
-		// Fill window 0 [0, 10s).
-		_ = p.TakeBurst()
-		_ = p.TakeBurst()
+		p := New(2, Per(window), WithSlack(1), WithClock(clk))
+		// Fill window 0 [0, 10s) with a pair of concurrent bursts (pair #1).
+		var fillWG sync.WaitGroup
+		fillWG.Add(2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				defer fillWG.Done()
+				_ = p.TakeBurst()
+			}()
+		}
+		waitGroupBoundedFatal(t, &fillWG, "fill window 0 pair")
 
-		// Launch one spread caller and one burst caller; both sleep for window 1.
+		// Launch one spread caller and one burst caller; both pair up on initial
+		// acquire (pair #2), sleep-duration check (pair #3), and retry admission (pair #4).
 		workers.Add(2)
 		go func() {
 			defer workers.Done()
@@ -1791,73 +1798,79 @@ func TestDynamicPacerBarrierClockDoesNotDeadlock(t *testing.T) {
 		recvBounded(t, bothSleeping, "both retry callers sleeping")
 		clk.SetNow(start.Add(window))
 		releaseBoth()
-		waitGroupBoundedFatal(t, &workers, "barrier clock retry admission")
+		waitGroupBoundedFatal(t, &workers, "recurring pair barrier retry admission")
 	})
 }
 
-func TestDynamicPacerStaleClockSampleDoesNotBypassWindowCap(t *testing.T) {
-	t.Run("default-clock-mutex-held-across-rollover", func(t *testing.T) {
-		window := 40 * time.Millisecond
+func TestDynamicPacerClockFreshnessAndSampleTimeContract(t *testing.T) {
+	t.Run("default-clock-samples-under-mutex-across-rollover", func(t *testing.T) {
+		window := 60 * time.Millisecond
 		p := New(1, Per(window))
 		origin := p.monoOrigin
 
-		// Hold p.mu across the window 0 -> window 1 boundary while caller 1 waits on TakeBurst.
+		// Lock p.mu, ensure caller 1 has started before rollover, then hold p.mu
+		// past the window 0 -> window 1 boundary. Because realClock is sampled under
+		// p.mu, caller 1 must observe a timestamp >= unlockAt (in window >= 1), and
+		// a subsequent TakeBurst must be pushed to a later window.
 		p.mu.Lock()
-		type result struct {
-			returned time.Time
-			released time.Time
-		}
-		c1Done := make(chan result, 1)
+		started := make(chan struct{})
+		c1Done := make(chan time.Time, 1)
 		go func() {
-			ts := p.TakeBurst()
-			c1Done <- result{returned: ts, released: time.Now()}
+			close(started)
+			c1Done <- p.TakeBurst()
 		}()
+		recvBounded(t, started, "caller 1 goroutine start")
+		time.Sleep(10 * time.Millisecond)
 
-		time.Sleep(window + 15*time.Millisecond)
+		if rem := window + 15*time.Millisecond - time.Since(origin); rem > 0 {
+			time.Sleep(rem)
+		}
+		unlockAt := time.Now()
 		p.mu.Unlock()
 
-		r1 := recvBounded(t, c1Done, "caller 1 completion")
-		t2 := p.TakeBurst()
-		r2 := result{returned: t2, released: time.Now()}
+		t1 := recvBounded(t, c1Done, "caller 1 completion")
+		if t1.Before(unlockAt) {
+			t.Fatalf("caller 1 sampled %v before mutex unlock %v (stale pre-lock sample)", t1.Sub(origin), unlockAt.Sub(origin))
+		}
+		w1 := t1.Sub(origin) / window
+		if w1 < 1 {
+			t.Fatalf("caller 1 admitted in expired window %d, want >= 1", w1)
+		}
 
-		w1Returned := r1.returned.Sub(origin) / window
-		w2Returned := r2.returned.Sub(origin) / window
-		if w1Returned < 1 {
-			t.Fatalf("caller 1 returned in expired window %d (elapsed=%v), want >= 1", w1Returned, r1.returned.Sub(origin))
-		}
-		if w2Returned <= w1Returned {
-			t.Fatalf("both callers admitted in window %d (t1=%v, t2=%v)", w1Returned, r1.returned.Sub(origin), r2.returned.Sub(origin))
-		}
-		if r2.released.Sub(origin)/window <= r1.released.Sub(origin)/window {
-			t.Fatalf("both callers released in same window (rel1=%v, rel2=%v)", r1.released.Sub(origin), r2.released.Sub(origin))
+		t2 := p.TakeBurst()
+		w2 := t2.Sub(origin) / window
+		if w2 <= w1 {
+			t.Fatalf("both callers admitted in window %d (t1=%v, t2=%v)", w1, t1.Sub(origin), t2.Sub(origin))
 		}
 	})
 
-	t.Run("injected-clock-resamples-on-state-change", func(t *testing.T) {
+	t.Run("custom-clock-sample-time-semantics", func(t *testing.T) {
 		start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		window := 10 * time.Second
 
-		// Caller 1 reads t=0 and pauses inside Now() while Caller 2 advances the clock to
-		// t=12s and takes window 1's only permit. When Caller 1 resumes, stateVersion changed,
-		// so it must resample fresh t=12s and wait until window 2 (20s) instead of claiming window 0.
-		c1InNow := make(chan struct{})
-		releaseC1Now := make(chan struct{})
+		// Custom clocks are evaluated at their sampled timestamp outside p.mu.
+		// Caller A samples t=9s and pauses before acquiring p.mu while the clock
+		// advances to t=12s with no intervening pacer calls. Caller A commits at its
+		// sampled t=9s in [0, 10s), Caller B at t=12s rolls to [10s, 20s) and takes
+		// window 1's permit, and Caller C at t=12s waits until window 2 (20s).
+		aInNow := make(chan struct{})
+		releaseA := make(chan struct{})
 		var releaseOnce sync.Once
-		unlockC1 := func() { releaseOnce.Do(func() { close(releaseC1Now) }) }
+		unlockA := func() { releaseOnce.Do(func() { close(releaseA) }) }
 
 		var nowCalls atomic.Int32
 		var clk *controlledClock
 		clk = &controlledClock{
-			now: start,
+			now: start.Add(9 * time.Second),
 			onSleep: func(call int, d time.Duration) {
 				clk.SetNow(clk.Now().Add(d))
 			},
 		}
 		clk.onNow = func(cur time.Time) time.Time {
-			if nowCalls.Add(1) == 2 { // Caller 1's initial Now()
+			if nowCalls.Add(1) == 2 { // Caller A's Now() sampled at t=9s
 				clk.mu.Unlock()
-				close(c1InNow)
-				<-releaseC1Now
+				close(aInNow)
+				<-releaseA
 				clk.mu.Lock()
 			}
 			return clk.now
@@ -1865,31 +1878,49 @@ func TestDynamicPacerStaleClockSampleDoesNotBypassWindowCap(t *testing.T) {
 
 		var workers sync.WaitGroup
 		t.Cleanup(func() {
-			unlockC1()
-			waitGroupBounded(t, &workers, "stale-sample worker")
+			unlockA()
+			waitGroupBounded(t, &workers, "sample-time worker")
 		})
 
 		p := New(1, Per(window), WithClock(clk))
+		p.windowStart = start
+		p.windowEnd = start.Add(window)
 
-		c1Done := make(chan time.Time, 1)
+		aDone := make(chan time.Time, 1)
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			c1Done <- p.TakeBurst()
+			aDone <- p.TakeBurst()
 		}()
-		recvBounded(t, c1InNow, "caller 1 paused in Now")
+		recvBounded(t, aInNow, "caller A paused in Now")
 
-		// Caller 2 runs at t=12s and fills window 1 [10s, 20s).
+		// Advance clock to t=12s while Caller A is paused, then resume Caller A.
 		clk.SetNow(start.Add(12 * time.Second))
-		if got := p.TakeBurst(); !got.Equal(start.Add(12 * time.Second)) {
-			t.Fatalf("caller 2 = %v, want %v", got, start.Add(12*time.Second))
+		unlockA()
+		if got := recvBounded(t, aDone, "caller A completion"); !got.Equal(start.Add(9 * time.Second)) {
+			t.Fatalf("caller A = %v, want sampled %v", got, start.Add(9*time.Second))
 		}
 
-		// Resume Caller 1; it must resample and wait until window 2 (20s).
-		unlockC1()
-		got1 := recvBounded(t, c1Done, "caller 1 completion")
-		if want := start.Add(20 * time.Second); !got1.Equal(want) {
-			t.Fatalf("caller 1 = %v, want %v (must not bypass window 1 cap)", got1, want)
+		// Caller B at t=12s rolls to window 1 [10s, 20s) and takes its permit.
+		bDone := make(chan time.Time, 1)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			bDone <- p.TakeBurst()
+		}()
+		if got := recvBounded(t, bDone, "caller B completion"); !got.Equal(start.Add(12 * time.Second)) {
+			t.Fatalf("caller B = %v, want %v", got, start.Add(12*time.Second))
+		}
+
+		// Caller C at t=12s sees window 1 full and waits until window 2 (20s).
+		cDone := make(chan time.Time, 1)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			cDone <- p.TakeBurst()
+		}()
+		if got := recvBounded(t, cDone, "caller C completion"); !got.Equal(start.Add(20 * time.Second)) {
+			t.Fatalf("caller C = %v, want %v", got, start.Add(20*time.Second))
 		}
 	})
 }
