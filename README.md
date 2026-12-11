@@ -11,8 +11,8 @@ how much time remains in the current window.
 - When `Take()` is called, the pacer shifts the window forward if the current
   time is past the window end, resetting per-window counters.
 - It computes `requestsLeft` and `timeLeft`, then uses
-  `interval = timeLeft / requestsLeft` to keep the remaining requests evenly
-  spaced over the remaining time.
+  `interval = timeLeft / (requestsLeft + 1)` to keep the remaining requests
+  evenly spaced over the remaining time without crowding the window boundary.
 - The next target time is `lastRequest + interval` (clamped to now); the caller
   sleeps until that target. This means spacing adapts if the caller was idle.
 - `WithSlack(n)` allows up to `n` requests per window to skip the spacing delay

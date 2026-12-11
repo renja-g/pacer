@@ -15,8 +15,8 @@ func main() {
 
 	fmt.Println("--- Phase 1: 10 requests (Calculated Spacing) ---")
 	// Expected: first request is immediate, then spacing is recalculated as
-	// remainingTime/remainingRequests. Early on this is ~10s/19 ~= 526ms.
-	// So 10 requests typically take ~4.7s, not ~5s.
+	// remainingTime/(remainingRequests+1). Early on this is ~10s/20 = 500ms,
+	// so 10 requests take ~4.5s.
 	for i := 1; i <= 10; i++ {
 		now := rl.Take()
 		delta := "N/A"

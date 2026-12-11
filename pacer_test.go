@@ -154,6 +154,14 @@ func TestNewPanics(t *testing.T) {
 			rate: 1,
 			opts: []Option{WithClock(nil)},
 		},
+		{
+			name: "window-overflows-time-range",
+			rate: 1,
+			opts: []Option{
+				Per(time.Second),
+				WithClock(&fakeClock{now: time.Unix(math.MaxInt64-62135596800, 0)}),
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -169,7 +177,7 @@ func TestNewPanics(t *testing.T) {
 	}
 }
 
-func TestDynamicPacerReserveSlack(t *testing.T) {
+func TestDynamicPacerSlack(t *testing.T) {
 	windowStart := time.Unix(0, 0)
 
 	type testCase struct {
@@ -186,9 +194,9 @@ func TestDynamicPacerReserveSlack(t *testing.T) {
 			name:               "no-slack",
 			slack:              0,
 			calls:              []time.Duration{0, 1 * time.Second},
-			wantDelays:         []time.Duration{0, 8 * time.Second},
+			wantDelays:         []time.Duration{0, 3500 * time.Millisecond},
 			wantSlackRemaining: 0,
-			wantLastRequest:    windowStart.Add(9 * time.Second),
+			wantLastRequest:    windowStart.Add(4500 * time.Millisecond),
 		},
 		{
 			name:               "slack-skips-delay",
@@ -202,23 +210,21 @@ func TestDynamicPacerReserveSlack(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			windowSize := 10 * time.Second
-			pacer := &DynamicPacer{
-				windowSize:     windowSize,
-				maxRequests:    2,
-				windowStart:    windowStart,
-				windowEnd:      windowStart.Add(windowSize),
-				slack:          tc.slack,
-				slackRemaining: tc.slack,
-			}
+			fc := &fakeClock{now: windowStart}
+			pacer := New(2, Per(10*time.Second), WithSlack(tc.slack), WithClock(fc))
 
 			if len(tc.calls) != len(tc.wantDelays) {
 				t.Fatalf("test case %q has mismatched calls and delays", tc.name)
 			}
 
 			for i, offset := range tc.calls {
-				now := windowStart.Add(offset)
-				delay := pacer.reserve(now, true)
+				fc.now = windowStart.Add(offset)
+				beforeSlept := len(fc.slept)
+				_ = pacer.Take()
+				var delay time.Duration
+				for _, d := range fc.slept[beforeSlept:] {
+					delay += d
+				}
 				if delay != tc.wantDelays[i] {
 					t.Fatalf("call %d delay = %v, want %v", i, delay, tc.wantDelays[i])
 				}
@@ -234,7 +240,7 @@ func TestDynamicPacerReserveSlack(t *testing.T) {
 	}
 }
 
-func TestDynamicPacerReserve(t *testing.T) {
+func TestDynamicPacerTakeAndBurst(t *testing.T) {
 	windowStart := time.Unix(0, 0)
 
 	type testCase struct {
@@ -252,9 +258,9 @@ func TestDynamicPacerReserve(t *testing.T) {
 			name:             "spread-true",
 			spread:           true,
 			calls:            []time.Duration{0, 1 * time.Second},
-			wantDelays:       []time.Duration{0, 8 * time.Second},
+			wantDelays:       []time.Duration{0, 3500 * time.Millisecond},
 			wantRequestsDone: 2,
-			wantLastRequest:  windowStart.Add(9 * time.Second),
+			wantLastRequest:  windowStart.Add(4500 * time.Millisecond),
 			wantWindowStart:  windowStart,
 		},
 		{
@@ -270,21 +276,25 @@ func TestDynamicPacerReserve(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			windowSize := 10 * time.Second
-			pacer := &DynamicPacer{
-				windowSize:  windowSize,
-				maxRequests: 2,
-				windowStart: windowStart,
-				windowEnd:   windowStart.Add(windowSize),
-			}
+			fc := &fakeClock{now: windowStart}
+			pacer := New(2, Per(10*time.Second), WithClock(fc))
 
 			if len(tc.calls) != len(tc.wantDelays) {
 				t.Fatalf("test case %q has mismatched calls and delays", tc.name)
 			}
 
 			for i, offset := range tc.calls {
-				now := windowStart.Add(offset)
-				delay := pacer.reserve(now, tc.spread)
+				fc.now = windowStart.Add(offset)
+				beforeSlept := len(fc.slept)
+				if tc.spread {
+					_ = pacer.Take()
+				} else {
+					_ = pacer.TakeBurst()
+				}
+				var delay time.Duration
+				for _, d := range fc.slept[beforeSlept:] {
+					delay += d
+				}
 				if delay != tc.wantDelays[i] {
 					t.Fatalf("call %d delay = %v, want %v", i, delay, tc.wantDelays[i])
 				}
@@ -303,7 +313,7 @@ func TestDynamicPacerReserve(t *testing.T) {
 	}
 }
 
-func TestDynamicPacerReserveFutureWindowStart(t *testing.T) {
+func TestDynamicPacerFutureWindowStart(t *testing.T) {
 	windowStart := time.Unix(0, 0).Add(10 * time.Second)
 	now := windowStart.Add(-5 * time.Second)
 
@@ -328,9 +338,9 @@ func TestDynamicPacerReserveFutureWindowStart(t *testing.T) {
 		{
 			name:             "spread-uses-window-start",
 			spread:           true,
-			wantDelay:        15*time.Second - time.Nanosecond,
+			wantDelay:        10 * time.Second,
 			wantRequestsDone: 2,
-			wantLastRequest:  windowStart.Add(10*time.Second - time.Nanosecond),
+			wantLastRequest:  windowStart.Add(5 * time.Second),
 			wantWindowStart:  windowStart,
 		},
 	}
@@ -338,6 +348,7 @@ func TestDynamicPacerReserveFutureWindowStart(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			windowSize := 10 * time.Second
+			fc := &fakeClock{now: now}
 			pacer := &DynamicPacer{
 				windowSize:     windowSize,
 				maxRequests:    2,
@@ -346,9 +357,19 @@ func TestDynamicPacerReserveFutureWindowStart(t *testing.T) {
 				requestsDone:   1,
 				lastRequestAt:  windowStart,
 				hasLastRequest: true,
+				clock:          fc,
 			}
 
-			delay := pacer.reserve(now, tc.spread)
+			if tc.spread {
+				_ = pacer.Take()
+			} else {
+				_ = pacer.TakeBurst()
+			}
+
+			var delay time.Duration
+			for _, d := range fc.slept {
+				delay += d
+			}
 			if delay != tc.wantDelay {
 				t.Fatalf("delay = %v, want %v", delay, tc.wantDelay)
 			}
@@ -365,103 +386,149 @@ func TestDynamicPacerReserveFutureWindowStart(t *testing.T) {
 	}
 }
 
-func TestDynamicPacerReserveConcurrentSameTimestamp(t *testing.T) {
-	type testCase struct {
-		name       string
-		rate       int
-		window     time.Duration
-		calls      int
-		wantDelays []time.Duration
-	}
+type virtualSleeper struct {
+	wakeAt time.Time
+	ch     chan struct{}
+}
 
-	cases := []testCase{
-		{
-			name:   "single-window-even-spacing",
-			rate:   5,
-			window: 10 * time.Second,
-			calls:  5,
-			wantDelays: []time.Duration{
-				0,
-				2500 * time.Millisecond,
-				5000 * time.Millisecond,
-				7500 * time.Millisecond,
-				10*time.Second - time.Nanosecond,
-			},
-		},
-		{
-			name:   "multi-window-no-overshoot",
-			rate:   3,
-			window: 10 * time.Second,
-			calls:  6,
-			wantDelays: []time.Duration{
-				0,
-				5 * time.Second,
-				10*time.Second - time.Nanosecond,
-				10 * time.Second,
-				15 * time.Second,
-				20*time.Second - time.Nanosecond,
-			},
-		},
-	}
+// virtualClock is a deterministic advancing clock for concurrent tests.
+// Once all active goroutines are sleeping, it jumps time to the earliest wakeAt.
+type virtualClock struct {
+	mu       sync.Mutex
+	now      time.Time
+	overrun  time.Duration
+	active   int
+	sleepers []*virtualSleeper
+}
 
-	start := time.Unix(0, 0)
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			p := New(tc.rate, Per(tc.window), WithClock(&fakeClock{now: start}))
-			for i := 0; i < tc.calls; i++ {
-				got := p.reserve(start, true)
-				if got != tc.wantDelays[i] {
-					t.Fatalf("call %d delay = %v, want %v", i, got, tc.wantDelays[i])
-				}
-			}
-		})
+func newVirtualClock(start time.Time, active int, overrun time.Duration) *virtualClock {
+	return &virtualClock{
+		now:     start,
+		overrun: overrun,
+		active:  active,
+	}
+}
+
+func (c *virtualClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *virtualClock) Sleep(d time.Duration) {
+	c.mu.Lock()
+	s := &virtualSleeper{
+		wakeAt: c.now.Add(d + c.overrun),
+		ch:     make(chan struct{}),
+	}
+	c.sleepers = append(c.sleepers, s)
+	c.maybeAdvanceLocked()
+	c.mu.Unlock()
+	<-s.ch
+}
+
+func (c *virtualClock) done() {
+	c.mu.Lock()
+	c.active--
+	c.maybeAdvanceLocked()
+	c.mu.Unlock()
+}
+
+func (c *virtualClock) maybeAdvanceLocked() {
+	if c.active <= 0 || len(c.sleepers) < c.active {
+		return
+	}
+	earliest := c.sleepers[0].wakeAt
+	for _, s := range c.sleepers[1:] {
+		if s.wakeAt.Before(earliest) {
+			earliest = s.wakeAt
+		}
+	}
+	if earliest.After(c.now) {
+		c.now = earliest
+	}
+	remaining := c.sleepers[:0]
+	for _, s := range c.sleepers {
+		if !s.wakeAt.After(c.now) {
+			close(s.ch)
+		} else {
+			remaining = append(remaining, s)
+		}
+	}
+	c.sleepers = remaining
+}
+
+func TestDynamicPacerSpreadOverrunFullThroughput(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	window := 10 * time.Millisecond
+	const (
+		rate    = 2
+		windows = 5
+		total   = rate * windows
+	)
+
+	// Clock whose Sleep wakes 1µs late on every call.
+	vc := newVirtualClock(start, 1, time.Microsecond)
+	p := New(rate, Per(window), WithClock(vc))
+
+	windowCounts := make([]int, windows)
+	for i := 0; i < total; i++ {
+		execAt := p.Take()
+		wIdx := int(execAt.Sub(start) / window)
+		if wIdx < 0 || wIdx >= windows {
+			t.Fatalf("call %d executed at +%v (window %d), want within first %d windows", i, execAt.Sub(start), wIdx, windows)
+		}
+		windowCounts[wIdx]++
+	}
+	vc.done()
+
+	for wIdx, count := range windowCounts {
+		if count != rate {
+			t.Fatalf("window %d count = %d, want %d (counts=%v)", wIdx, count, rate, windowCounts)
+		}
 	}
 }
 
 func TestDynamicPacerSpreadAndBurstHalfOpenWindowCap(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	window := 10 * time.Second
-	p := New(2, Per(window), WithClock(fixedClock{now: start}))
+	vc := newVirtualClock(start, 4, 0)
+	p := New(2, Per(window), WithClock(vc))
 
-	got := []time.Duration{
-		p.Take().Sub(start),
-		p.Take().Sub(start),
-		p.TakeBurst().Sub(start),
-		p.TakeBurst().Sub(start),
-	}
+	results := make([]time.Duration, 4)
+	var wg sync.WaitGroup
+	wg.Add(4)
 
-	want := []time.Duration{
-		0,
-		window - time.Nanosecond,
-		window,
-		window,
-	}
-
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("call %d scheduled at +%v, want +%v", i, got[i], want[i])
+	run := func(idx int, burst bool) {
+		defer wg.Done()
+		defer vc.done()
+		var execAt time.Time
+		if burst {
+			execAt = p.TakeBurst()
+		} else {
+			execAt = p.Take()
 		}
+		results[idx] = execAt.Sub(start)
 	}
 
-	// Verify strict half-open window counts: [0, window) and [window, 2*window).
+	// Launch two spread callers and two burst callers concurrently at t=0.
+	go run(0, false)
+	go run(1, false)
+	go run(2, true)
+	go run(3, true)
+	wg.Wait()
+
 	windowCounts := map[int]int{}
-	for _, d := range got {
+	for _, d := range results {
+		if d < 0 || d >= 2*window {
+			t.Fatalf("request executed at +%v, want within [0, %v)", d, 2*window)
+		}
 		windowCounts[int(d/window)]++
 	}
 	if windowCounts[0] != 2 || windowCounts[1] != 2 {
-		t.Fatalf("windowCounts = %v, want 2 in window 0 and 2 in window 1", windowCounts)
+		t.Fatalf("windowCounts = %v (results=%v), want 2 in window 0 and 2 in window 1", windowCounts, results)
 	}
 }
-
-type fixedClock struct {
-	now time.Time
-}
-
-func (f fixedClock) Now() time.Time {
-	return f.now
-}
-
-func (f fixedClock) Sleep(time.Duration) {}
 
 func TestDynamicPacerConcurrentTakeRespectsWindows(t *testing.T) {
 	const (
@@ -470,7 +537,8 @@ func TestDynamicPacerConcurrentTakeRespectsWindows(t *testing.T) {
 		total  = 20
 	)
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	p := New(rate, Per(window), WithClock(fixedClock{now: start}))
+	vc := newVirtualClock(start, total, 100*time.Microsecond)
+	p := New(rate, Per(window), WithClock(vc))
 
 	results := make([]time.Duration, total)
 	var wg sync.WaitGroup
@@ -478,6 +546,7 @@ func TestDynamicPacerConcurrentTakeRespectsWindows(t *testing.T) {
 	for i := 0; i < total; i++ {
 		go func(idx int) {
 			defer wg.Done()
+			defer vc.done()
 			execAt := p.Take()
 			results[idx] = execAt.Sub(start)
 		}(i)
@@ -489,49 +558,20 @@ func TestDynamicPacerConcurrentTakeRespectsWindows(t *testing.T) {
 	// Assert strict half-open windows: [0, window) and [window, 2*window).
 	for i := 0; i < rate; i++ {
 		if results[i] < 0 || results[i] >= window {
-			t.Fatalf("window 1 request %d scheduled at %v, want within [0, %v)", i, results[i], window)
+			t.Fatalf("window 1 request %d executed at %v, want within [0, %v)", i, results[i], window)
 		}
 	}
 	for i := rate; i < total; i++ {
 		if results[i] < window || results[i] >= 2*window {
-			t.Fatalf("window 2 request %d scheduled at %v, want within [%v, %v)", i, results[i], window, 2*window)
+			t.Fatalf("window 2 request %d executed at %v, want within [%v, %v)", i, results[i], window, 2*window)
 		}
-	}
-}
-
-func TestDynamicPacerReserveBurstDoesNotRewindLastRequest(t *testing.T) {
-	start := time.Unix(0, 0)
-	window := 10 * time.Second
-	p := New(4, Per(window), WithClock(&fakeClock{now: start}))
-
-	if d := p.reserve(start, true); d != 0 {
-		t.Fatalf("call 0 delay = %v, want 0", d)
-	}
-
-	wantSecond := window / 3
-	if d := p.reserve(start, true); d != wantSecond {
-		t.Fatalf("call 1 delay = %v, want %v", d, wantSecond)
-	}
-
-	// TakeBurst at t=1s must not overwrite the future scheduled lastRequestAt.
-	if d := p.reserve(start.Add(time.Second), false); d != 0 {
-		t.Fatalf("burst call delay = %v, want 0", d)
-	}
-	if !p.lastRequestAt.Equal(start.Add(wantSecond)) {
-		t.Fatalf("lastRequestAt = %v, want %v", p.lastRequestAt, start.Add(wantSecond))
-	}
-
-	// Final spread request at t=1s should stay inside [0, 10s): windowEnd - 1ns -> delay 9s - 1ns.
-	wantFinal := 9*time.Second - time.Nanosecond
-	if d := p.reserve(start.Add(time.Second), true); d != wantFinal {
-		t.Fatalf("final call delay = %v, want %v", d, wantFinal)
 	}
 }
 
 func TestDynamicPacerNearUnixNanoLimit(t *testing.T) {
 	// Start 5s before the signed int64 UnixNano limit (2262-04-11) with a 10s window.
 	// Raw int64 UnixNano arithmetic wraps windowEnd negative and grants the second
-	// request immediately; time.Time arithmetic preserves the 8s pacing delay.
+	// request immediately; time.Time arithmetic preserves pacing.
 	start := time.Unix(0, math.MaxInt64).Add(-5 * time.Second)
 	fc := &fakeClock{now: start}
 	p := New(2, Per(10*time.Second), WithClock(fc))
@@ -543,116 +583,231 @@ func TestDynamicPacerNearUnixNanoLimit(t *testing.T) {
 
 	fc.now = start.Add(1 * time.Second)
 	t2 := p.Take()
-	wantT2 := start.Add(9 * time.Second)
+	wantT2 := start.Add(4500 * time.Millisecond)
 	if !t2.Equal(wantT2) {
 		t.Fatalf("second Take = %v, want %v", t2, wantT2)
 	}
-	if len(fc.slept) != 1 || fc.slept[0] != 8*time.Second {
-		t.Fatalf("slept = %v, want [8s]", fc.slept)
+	if len(fc.slept) != 1 || fc.slept[0] != 3500*time.Millisecond {
+		t.Fatalf("slept = %v, want [3.5s]", fc.slept)
 	}
 }
 
-type scriptedClock struct {
+type controlledClock struct {
 	mu      sync.Mutex
-	nowSeq  []time.Time
-	nowIdx  int
+	now     time.Time
 	slept   []time.Duration
-	onSleep func(d time.Duration)
+	onSleep func(call int, d time.Duration)
 }
 
-func (c *scriptedClock) Now() time.Time {
+func (c *controlledClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.nowIdx >= len(c.nowSeq) {
-		return c.nowSeq[len(c.nowSeq)-1]
-	}
-	t := c.nowSeq[c.nowIdx]
-	c.nowIdx++
-	return t
+	return c.now
 }
 
-func (c *scriptedClock) Sleep(d time.Duration) {
+func (c *controlledClock) SetNow(t time.Time) {
 	c.mu.Lock()
+	c.now = t
+	c.mu.Unlock()
+}
+
+func (c *controlledClock) Sleep(d time.Duration) {
+	c.mu.Lock()
+	call := len(c.slept)
 	c.slept = append(c.slept, d)
 	cb := c.onSleep
 	c.mu.Unlock()
 	if cb != nil {
-		cb(d)
+		cb(call, d)
 	}
 }
 
-func TestDynamicPacerTakeRefreshesDeadlineAndRevalidatesWindow(t *testing.T) {
+func TestDynamicPacerTwoLateBurstWaitersNoInfiniteRetry(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	window := 10 * time.Second
 
-	t.Run("delayed-before-sleep-within-reserved-window", func(t *testing.T) {
-		// Now() sequence:
-		// 1: New() at t=0
-		// 2: 1st TakeBurst() at t=0 -> fills [0, 10s)
-		// 3: 2nd TakeBurst() reserves [10s, 20s) at t=0
-		// 4: 2nd TakeBurst() refreshes clock before sleep -> t=12s (already past target 10s, still in [10s, 20s))
-		clk := &scriptedClock{
-			nowSeq: []time.Time{
-				start,
-				start,
-				start,
-				start.Add(12 * time.Second),
-			},
-		}
-		p := New(1, Per(window), WithClock(clk))
-		_ = p.TakeBurst()
+	// Deterministic two-waiter regression test:
+	// Rate 1 per 10s. Window 0 is filled at t=0.
+	// Caller A queues for window 1 (sleeps 10s), Caller B queues for window 2 (sleeps 20s).
+	// Both wake one window late: A wakes in window 2 (t=22s), B wakes in window 3 (t=32s).
+	// A must be admitted in window 2 and B in window 3 (order preserved, cap preserved, no ping-pong).
+	aSleeping := make(chan struct{})
+	bSleeping := make(chan struct{})
+	wakeA := make(chan struct{})
+	wakeB := make(chan struct{})
 
-		got := p.TakeBurst()
-		want := start.Add(12 * time.Second)
-		if !got.Equal(want) {
-			t.Fatalf("TakeBurst = %v, want %v", got, want)
-		}
-		if len(clk.slept) != 0 {
-			t.Fatalf("slept = %v, want no sleep when deadline already passed within window", clk.slept)
-		}
-	})
+	var clk *controlledClock
+	clk = &controlledClock{
+		now: start,
+		onSleep: func(call int, d time.Duration) {
+			switch call {
+			case 0: // Caller A enters Sleep(10s)
+				close(aSleeping)
+				<-wakeA
+			case 1: // Caller B enters Sleep(20s)
+				close(bSleeping)
+				<-wakeB
+			default:
+				t.Errorf("unexpected extra sleep #%d of %v (possible infinite retry)", call, d)
+				clk.SetNow(clk.Now().Add(d))
+			}
+		},
+	}
 
-	t.Run("sleep-overshoots-window-revalidates", func(t *testing.T) {
-		// Now() sequence:
-		// 1: New() at t=0
-		// 2: 1st TakeBurst() at t=0 -> fills [0, 10s)
-		// 3: 2nd TakeBurst() reserves [10s, 20s) at t=0
-		// 4: 2nd TakeBurst() checks before sleep -> t=0, calls Sleep(10s)
-		// 5: 2nd TakeBurst() wakes late at t=22s (>= windowEnd 20s) -> must revalidate
-		// 6: 2nd TakeBurst() re-reserves at t=22s -> takes [20s, 30s) immediately
-		// 7: 3rd TakeBurst() at t=22s -> [20s, 30s) is now full, must wait until 30s
-		// 8: 3rd TakeBurst() checks before sleep -> t=22s, calls Sleep(8s)
-		// 9: 3rd TakeBurst() wakes at t=30s
-		clk := &scriptedClock{
-			nowSeq: []time.Time{
-				start,
-				start,
-				start,
-				start,
-				start.Add(22 * time.Second),
-				start.Add(22 * time.Second),
-				start.Add(22 * time.Second),
-				start.Add(22 * time.Second),
-				start.Add(30 * time.Second),
-			},
-		}
-		p := New(1, Per(window), WithClock(clk))
-		_ = p.TakeBurst()
+	p := New(1, Per(window), WithClock(clk))
+	// Fill window 0 at t=0.
+	if got := p.TakeBurst(); !got.Equal(start) {
+		t.Fatalf("initial TakeBurst = %v, want %v", got, start)
+	}
 
-		t2 := p.TakeBurst()
-		if !t2.Equal(start.Add(22 * time.Second)) {
-			t.Fatalf("2nd TakeBurst = %v, want %v", t2, start.Add(22*time.Second))
-		}
+	aDone := make(chan time.Time, 1)
+	bDone := make(chan time.Time, 1)
 
-		// A concurrent/subsequent caller at t=22s must NOT also get an immediate permit in [20s, 30s).
-		t3 := p.TakeBurst()
-		if !t3.Equal(start.Add(30 * time.Second)) {
-			t.Fatalf("3rd TakeBurst = %v, want %v", t3, start.Add(30*time.Second))
-		}
-		if len(clk.slept) != 2 || clk.slept[0] != 10*time.Second || clk.slept[1] != 8*time.Second {
-			t.Fatalf("slept = %v, want [10s, 8s]", clk.slept)
-		}
-	})
+	go func() { aDone <- p.TakeBurst() }()
+	<-aSleeping
+
+	go func() { bDone <- p.TakeBurst() }()
+	<-bSleeping
+
+	// Wake A one window late at t=22s (window 2).
+	clk.SetNow(start.Add(22 * time.Second))
+	close(wakeA)
+	aExec := <-aDone
+	if want := start.Add(22 * time.Second); !aExec.Equal(want) {
+		t.Fatalf("caller A executed at %v, want %v", aExec, want)
+	}
+
+	// Wake B one window late at t=32s (window 3).
+	clk.SetNow(start.Add(32 * time.Second))
+	close(wakeB)
+	bExec := <-bDone
+	if want := start.Add(32 * time.Second); !bExec.Equal(want) {
+		t.Fatalf("caller B executed at %v, want %v", bExec, want)
+	}
+
+	if len(clk.slept) != 2 || clk.slept[0] != 10*time.Second || clk.slept[1] != 20*time.Second {
+		t.Fatalf("slept = %v, want [10s, 20s]", clk.slept)
+	}
+}
+
+func TestDynamicPacerTwoLateBurstWaitersPreservesQueueOrder(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	window := 10 * time.Second
+
+	// Even if B wakes up in window 2 (t=21s) while A is still asleep, B must not
+	// steal A's slot in window 2: B waits for window 3 (t=30s) and A gets window 2 (t=25s).
+	aSleeping := make(chan struct{})
+	bSleeping1 := make(chan struct{})
+	bSleeping2 := make(chan struct{})
+	wakeA := make(chan struct{})
+	wakeB1 := make(chan struct{})
+	wakeB2 := make(chan struct{})
+
+	var clk *controlledClock
+	clk = &controlledClock{
+		now: start,
+		onSleep: func(call int, d time.Duration) {
+			switch call {
+			case 0: // A sleeps 10s
+				close(aSleeping)
+				<-wakeA
+			case 1: // B sleeps 20s
+				close(bSleeping1)
+				<-wakeB1
+			case 2: // B woke at 21s while A is still ahead -> sleeps 9s until window 3 (30s)
+				close(bSleeping2)
+				<-wakeB2
+			default:
+				t.Errorf("unexpected extra sleep #%d of %v", call, d)
+				clk.SetNow(clk.Now().Add(d))
+			}
+		},
+	}
+
+	p := New(1, Per(window), WithClock(clk))
+	_ = p.TakeBurst()
+
+	aDone := make(chan time.Time, 1)
+	bDone := make(chan time.Time, 1)
+
+	go func() { aDone <- p.TakeBurst() }()
+	<-aSleeping
+
+	go func() { bDone <- p.TakeBurst() }()
+	<-bSleeping1
+
+	// B wakes at t=21s while A is still asleep -> B must defer to window 3.
+	clk.SetNow(start.Add(21 * time.Second))
+	close(wakeB1)
+	<-bSleeping2
+
+	// A wakes at t=25s -> A gets window 2.
+	clk.SetNow(start.Add(25 * time.Second))
+	close(wakeA)
+	aExec := <-aDone
+	if want := start.Add(25 * time.Second); !aExec.Equal(want) {
+		t.Fatalf("caller A executed at %v, want %v", aExec, want)
+	}
+
+	// B wakes at t=30s -> B gets window 3.
+	clk.SetNow(start.Add(30 * time.Second))
+	close(wakeB2)
+	bExec := <-bDone
+	if want := start.Add(30 * time.Second); !bExec.Equal(want) {
+		t.Fatalf("caller B executed at %v, want %v", bExec, want)
+	}
+}
+
+func TestDynamicPacerBackwardClockStepDuringSleep(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	window := 10 * time.Second
+
+	var clk *controlledClock
+	clk = &controlledClock{
+		now: start.Add(9 * time.Second),
+		onSleep: func(call int, d time.Duration) {
+			if call == 0 {
+				// Clock steps back / stays at t=9s during the first sleep.
+				clk.SetNow(start.Add(9 * time.Second))
+				return
+			}
+			// On retry, clock advances normally to t=10s.
+			clk.SetNow(clk.Now().Add(d))
+		},
+	}
+
+	p := New(1, Per(window), WithClock(clk))
+	// Construct with window [0, 10s) and take first permit at t=9s.
+	p.windowStart = start
+	p.windowEnd = start.Add(window)
+
+	t1 := p.TakeBurst()
+	if !t1.Equal(start.Add(9 * time.Second)) {
+		t.Fatalf("1st TakeBurst = %v, want %v", t1, start.Add(9*time.Second))
+	}
+
+	// Second call must NOT return early when clock reads t=9s after the first sleep.
+	t2 := p.TakeBurst()
+	if !t2.Equal(start.Add(10 * time.Second)) {
+		t.Fatalf("2nd TakeBurst = %v, want %v", t2, start.Add(10*time.Second))
+	}
+	if len(clk.slept) != 2 || clk.slept[0] != time.Second || clk.slept[1] != time.Second {
+		t.Fatalf("slept = %v, want [1s, 1s]", clk.slept)
+	}
+}
+
+func TestDynamicPacerUpperTimeBoundaryRolloverDoesNotSpin(t *testing.T) {
+	fc := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	p := New(1, Per(time.Second), WithClock(fc))
+
+	// Jump clock to upper time.Time boundary where Add(1s) saturates.
+	tMax := time.Unix(math.MaxInt64-62135596800, 0)
+	fc.now = tMax
+
+	got := p.TakeBurst()
+	if !got.Equal(tMax) {
+		t.Fatalf("TakeBurst at upper boundary = %v, want %v", got, tMax)
+	}
 }
 
 func TestDynamicPacerMaxDurationOverflowProtection(t *testing.T) {

@@ -15,6 +15,7 @@
 package pacer
 
 import (
+	"math"
 	"sync"
 	"time"
 )
@@ -88,15 +89,17 @@ type DynamicPacer struct {
 	slack          int
 	slackRemaining int
 	clock          Clock
+
+	waiters []*waiter
 }
 
-type reservation struct {
-	target    time.Time
-	windowEnd time.Time
+type waiter struct {
+	spread bool
 }
 
 // New creates a new pacer for the given rate.
-// It panics if rate <= 0, the configured window <= 0, or slack < 0.
+// It panics if rate <= 0, the configured window <= 0, slack < 0, clock is nil,
+// or the initial window overflows time.Time.
 func New(rate int, opts ...Option) *DynamicPacer {
 	if rate <= 0 {
 		panic("pacer: rate must be positive")
@@ -118,12 +121,16 @@ func New(rate int, opts ...Option) *DynamicPacer {
 	}
 
 	now := cfg.clock.Now()
+	windowEnd := now.Add(cfg.per)
+	if !windowEnd.After(now) {
+		panic("pacer: window overflows time range")
+	}
 
 	return &DynamicPacer{
 		windowSize:     cfg.per,
 		maxRequests:    rate,
 		windowStart:    now,
-		windowEnd:      now.Add(cfg.per),
+		windowEnd:      windowEnd,
 		slack:          cfg.slack,
 		slackRemaining: cfg.slack,
 		clock:          cfg.clock,
@@ -147,116 +154,187 @@ func (s *DynamicPacer) activeClock() Clock {
 	return s.clock
 }
 
-func (s *DynamicPacer) nextReservation(clock Clock, spread bool) (time.Time, reservation) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := clock.Now()
-	return now, s.reserveLocked(now, spread)
-}
-
 func (s *DynamicPacer) take(spread bool) time.Time {
 	clock := s.activeClock()
+	var w *waiter
+	defer func() {
+		if w != nil {
+			s.removeWaiter(w)
+		}
+	}()
 
 	for {
-		now, res := s.nextReservation(clock, spread)
-
-		if !res.target.After(now) {
+		admitted, now, target := s.step(clock, spread, &w)
+		if admitted {
+			w = nil
 			return now
 		}
 
-		// Sleep only until the reservation deadline and handle waits longer
-		// than a single time.Duration (~292 years) in chunks.
-		cur := clock.Now()
-		for cur.Before(res.windowEnd) {
-			remaining := res.target.Sub(cur)
-			if remaining <= 0 {
-				break
-			}
+		// target.Sub(now) saturates at math.MaxInt64, naturally chunking waits
+		// longer than a single time.Duration (~292 years).
+		if remaining := target.Sub(now); remaining > 0 {
 			clock.Sleep(remaining)
-			next := clock.Now()
-			if !next.After(cur) {
-				// Non-advancing clock (e.g. fixed test clock): avoid spinning.
-				break
-			}
-			cur = next
 		}
-
-		if !cur.Before(res.windowEnd) {
-			// The reserved window elapsed before execution; re-reserve in the active window.
-			continue
-		}
-		if cur.After(res.target) {
-			return cur
-		}
-		return res.target
 	}
 }
 
-// reserve calculates the required wait time without blocking.
-func (s *DynamicPacer) reserve(now time.Time, spread bool) time.Duration {
+func (s *DynamicPacer) step(clock Clock, spread bool, wp **waiter) (admitted bool, now time.Time, target time.Time) {
 	s.mu.Lock()
-	res := s.reserveLocked(now, spread)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
 
-	if !res.target.After(now) {
-		return 0
-	}
-	return res.target.Sub(now)
+	now = clock.Now()
+	admitted, target = s.tryAdmitOrPlanLocked(now, spread, wp)
+	return admitted, now, target
 }
 
-func (s *DynamicPacer) reserveLocked(now time.Time, spread bool) reservation {
-	// 1. Shift window if current time has passed the active window boundary.
-	if !now.Before(s.windowEnd) {
-		for !now.Before(s.windowEnd) {
-			elapsed := now.Sub(s.windowStart)
-			intervalsPassed := elapsed / s.windowSize
-			if intervalsPassed <= 0 {
-				intervalsPassed = 1
-			}
-			s.windowStart = s.windowStart.Add(intervalsPassed * s.windowSize)
-			s.windowEnd = s.windowStart.Add(s.windowSize)
+func (s *DynamicPacer) removeWaiter(w *waiter) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.removeWaiterLocked(w)
+}
+
+func (s *DynamicPacer) removeWaiterLocked(w *waiter) {
+	if w == nil {
+		return
+	}
+	for i, cur := range s.waiters {
+		if cur == w {
+			copy(s.waiters[i:], s.waiters[i+1:])
+			s.waiters[len(s.waiters)-1] = nil
+			s.waiters = s.waiters[:len(s.waiters)-1]
+			return
 		}
-		s.requestsDone = 0
-		s.lastRequestAt = time.Time{}
-		s.hasLastRequest = false
-		s.slackRemaining = s.slack
+	}
+}
+
+func (s *DynamicPacer) waitersAheadLocked(w *waiter) int {
+	if w == nil {
+		return len(s.waiters)
+	}
+	for i, cur := range s.waiters {
+		if cur == w {
+			return i
+		}
+	}
+	return len(s.waiters)
+}
+
+func (s *DynamicPacer) ensureQueuedLocked(spread bool, wp **waiter) {
+	if *wp != nil {
+		return
+	}
+	w := &waiter{spread: spread}
+	s.waiters = append(s.waiters, w)
+	*wp = w
+}
+
+func addWindows(start time.Time, windowSize time.Duration, count int) time.Time {
+	t := start
+	maxStep := int(math.MaxInt64 / int64(windowSize))
+	if maxStep <= 0 {
+		maxStep = 1
+	}
+	for count > 0 {
+		step := count
+		if step > maxStep {
+			step = maxStep
+		}
+		next := t.Add(time.Duration(step) * windowSize)
+		if !next.After(t) {
+			return t
+		}
+		t = next
+		count -= step
+	}
+	return t
+}
+
+func (s *DynamicPacer) advanceWindowLocked(now time.Time) {
+	if now.Before(s.windowEnd) {
+		return
+	}
+	var nextStart time.Time
+	if elapsed := now.Sub(s.windowStart); elapsed < math.MaxInt64 {
+		intervalsPassed := elapsed / s.windowSize
+		nextStart = s.windowStart.Add(intervalsPassed * s.windowSize)
+	} else {
+		nextStart = now
+	}
+	nextEnd := nextStart.Add(s.windowSize)
+	if !nextStart.After(s.windowStart) || !nextEnd.After(nextStart) {
+		// Reached upper time.Time boundary; avoid invalid or non-advancing windows.
+		s.windowStart = now
+		s.windowEnd = now
+	} else {
+		s.windowStart = nextStart
+		s.windowEnd = nextEnd
+	}
+	s.requestsDone = 0
+	s.lastRequestAt = time.Time{}
+	s.hasLastRequest = false
+	s.slackRemaining = s.slack
+}
+
+func (s *DynamicPacer) admitLocked(now time.Time, w *waiter) {
+	s.removeWaiterLocked(w)
+	s.requestsDone++
+	if !s.hasLastRequest || now.After(s.lastRequestAt) {
+		s.lastRequestAt = now
+	}
+	s.hasLastRequest = true
+}
+
+func (s *DynamicPacer) tryAdmitOrPlanLocked(now time.Time, spread bool, wp **waiter) (admitted bool, target time.Time) {
+	// 1. Shift window if current time has passed the active window boundary.
+	s.advanceWindowLocked(now)
+
+	requestsLeft := s.maxRequests - s.requestsDone
+	ahead := s.waitersAheadLocked(*wp)
+
+	// 2. Current window has no capacity left for this waiter (after earlier queued waiters).
+	if ahead >= requestsLeft {
+		overflow := ahead - requestsLeft
+		windowsAhead := 1 + overflow/s.maxRequests
+		futureWindowStart := addWindows(s.windowStart, s.windowSize, windowsAhead)
+		target = futureWindowStart
+		if spread {
+			slotInWindow := overflow % s.maxRequests
+			slotInterval := s.windowSize / time.Duration(s.maxRequests)
+			if offset := time.Duration(slotInWindow) * slotInterval; offset > 0 {
+				if next := futureWindowStart.Add(offset); next.After(futureWindowStart) {
+					target = next
+				}
+			}
+		}
+		if !target.After(now) {
+			// Saturated at the upper time.Time boundary; admit rather than spin.
+			s.admitLocked(now, *wp)
+			return true, now
+		}
+		s.ensureQueuedLocked(spread, wp)
+		return false, target
 	}
 
+	// 3. Wait if clock is currently before the active window start.
 	effectiveNow := now
-	if effectiveNow.Before(s.windowStart) {
+	beforeWindow := now.Before(s.windowStart)
+	if beforeWindow {
 		effectiveNow = s.windowStart
 	}
 
-	requestsLeft := s.maxRequests - s.requestsDone
-
-	// 2. Window exhausted
-	if requestsLeft <= 0 {
-		s.windowStart = s.windowEnd
-		s.windowEnd = s.windowStart.Add(s.windowSize)
-		s.requestsDone = 1
-		s.lastRequestAt = s.windowStart
-		s.hasLastRequest = true
-		s.slackRemaining = s.slack
-		return reservation{
-			target:    s.windowStart,
-			windowEnd: s.windowEnd,
-		}
-	}
-
 	if !spread {
-		s.requestsDone++
-		if !s.hasLastRequest || effectiveNow.After(s.lastRequestAt) {
-			s.lastRequestAt = effectiveNow
+		if beforeWindow {
+			s.ensureQueuedLocked(spread, wp)
+			return false, effectiveNow
 		}
-		s.hasLastRequest = true
-		return reservation{
-			target:    effectiveNow,
-			windowEnd: s.windowEnd,
-		}
+		s.admitLocked(now, *wp)
+		return true, now
 	}
 
-	// 3. Dynamic spacing
+	// 4. Dynamic spacing within the current window.
+	// Divide remaining time by (requestsLeft + 1) so the final request leaves
+	// one full spacing interval before windowEnd instead of colliding with the
+	// next window boundary on small timer overruns.
 	base := effectiveNow
 	if s.hasLastRequest && s.lastRequestAt.After(base) {
 		base = s.lastRequestAt
@@ -265,37 +343,40 @@ func (s *DynamicPacer) reserveLocked(now time.Time, spread bool) reservation {
 	if timeLeft < 0 {
 		timeLeft = 0
 	}
-	interval := timeLeft / time.Duration(requestsLeft)
 
-	targetTime := effectiveNow
-	maxTarget := s.windowEnd.Add(-time.Nanosecond)
-
-	// 4. Target calculation
-	var delay time.Duration
+	var targetTime time.Time
 	if s.hasLastRequest {
-		targetTime = s.lastRequestAt.Add(interval)
-		if targetTime.After(maxTarget) {
-			targetTime = maxTarget
-		}
-		if targetTime.Before(effectiveNow) {
-			targetTime = effectiveNow
-		}
-		delay = targetTime.Sub(effectiveNow)
-	}
-
-	if delay > 0 && s.slackRemaining > 0 {
-		s.slackRemaining--
+		interval := timeLeft / time.Duration(requestsLeft+1)
+		targetTime = s.lastRequestAt.Add(time.Duration(ahead+1) * interval)
+	} else if ahead > 0 {
+		interval := timeLeft / time.Duration(requestsLeft)
+		targetTime = effectiveNow.Add(time.Duration(ahead) * interval)
+	} else {
 		targetTime = effectiveNow
 	}
 
-	s.requestsDone++
-	if !s.hasLastRequest || targetTime.After(s.lastRequestAt) {
-		s.lastRequestAt = targetTime
+	if s.windowEnd.After(s.windowStart) {
+		maxTarget := s.windowEnd.Add(-time.Nanosecond)
+		if targetTime.After(maxTarget) {
+			targetTime = maxTarget
+		}
 	}
-	s.hasLastRequest = true
+	if targetTime.Before(effectiveNow) {
+		targetTime = effectiveNow
+	}
 
-	return reservation{
-		target:    targetTime,
-		windowEnd: s.windowEnd,
+	if !beforeWindow {
+		if !targetTime.After(now) {
+			s.admitLocked(now, *wp)
+			return true, now
+		}
+		if ahead == 0 && s.slackRemaining > 0 {
+			s.slackRemaining--
+			s.admitLocked(now, *wp)
+			return true, now
+		}
 	}
+
+	s.ensureQueuedLocked(spread, wp)
+	return false, targetTime
 }
