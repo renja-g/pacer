@@ -123,6 +123,8 @@ func (q *turnQueue) acquire(seq uint64) chan struct{} {
 	return ch
 }
 
+const maxRetainedQueueCap = 64
+
 func (q *turnQueue) release() chan struct{} {
 	if q.head < len(q.entries) {
 		next := q.entries[q.head]
@@ -130,12 +132,23 @@ func (q *turnQueue) release() chan struct{} {
 		q.head++
 		q.headSeq = next.seq
 		if q.head == len(q.entries) {
-			q.entries = q.entries[:0]
+			if cap(q.entries) > maxRetainedQueueCap {
+				q.entries = nil
+			} else {
+				q.entries = q.entries[:0]
+			}
 			q.head = 0
-		} else if q.head >= 64 && q.head*2 >= len(q.entries) {
-			n := copy(q.entries, q.entries[q.head:])
-			clear(q.entries[n:])
-			q.entries = q.entries[:n]
+		} else if q.head >= maxRetainedQueueCap && q.head*2 >= len(q.entries) {
+			rem := len(q.entries) - q.head
+			if cap(q.entries) > maxRetainedQueueCap && rem*4 < cap(q.entries) {
+				shrunk := make([]turnEntry, rem, max(rem*2, maxRetainedQueueCap))
+				copy(shrunk, q.entries[q.head:])
+				q.entries = shrunk
+			} else {
+				n := copy(q.entries, q.entries[q.head:])
+				clear(q.entries[n:])
+				q.entries = q.entries[:n]
+			}
 			q.head = 0
 		}
 		return next.ch
@@ -263,7 +276,7 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 		backlogged = true
 		timerWaited = true
 		waitedTarget = target
-		if remaining := target.Sub(now); remaining > 0 {
+		if remaining := target.Sub(clock.Now()); remaining > 0 {
 			clock.Sleep(remaining)
 		}
 	}
@@ -280,7 +293,7 @@ func (s *DynamicPacer) take(spread bool) time.Time {
 		backlogged = true
 		timerWaited = true
 		waitedTarget = nextTarget
-		if remaining := nextTarget.Sub(cur); remaining > 0 {
+		if remaining := nextTarget.Sub(clock.Now()); remaining > 0 {
 			clock.Sleep(remaining)
 		}
 	}
